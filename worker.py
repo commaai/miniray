@@ -470,7 +470,7 @@ def get_globally_scheduled_group(r_master: StrictRedis,
   p = active_workers.index(active_key) / len(active_workers)  # p is a point in [0, 1)
   group_weights = [max(job_metadatas[j].priority for j in groups[g]) for g in group_names]
   group_intervals = get_job_intervals(group_weights, len(active_workers))
-  group_index = next((i for i, end in enumerate(group_intervals) if end >= p + 1e-7), len(group_intervals) - 1)
+  group_index = next(i for i, end in enumerate(group_intervals) if end >= p + 1e-7)
   return group_names[group_index]
 
 def get_randomly_scheduled_group(groups: dict[str, list[str]],
