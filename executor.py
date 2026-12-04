@@ -42,6 +42,7 @@ PENDING_TASK_SAFETY_TTL = 3 * 24 * 60 * 60
 DEFAULT_RESULT_PAYLOAD_TIMEOUT_SECONDS = 20 * 60
 USE_MAIN_RESULT_REDIS = bool(int(os.getenv("USE_MAIN_RESULT_REDIS", "0")))
 REMOTE_QUEUE = 'remote_v3'
+MIN_PRIORITY = 1
 # Extreme priorities cause inefficient context switching between jobs.
 MAX_PRIORITY = 20
 DEFAULT_LOGGER = get_stream_logger('miniray', level=logging.INFO)
@@ -89,10 +90,14 @@ class JobMetadata(NamedTuple):
   env: dict[str, str]
   job_group: str
 
+def clamp_priority(priority: int) -> int:
+  return max(MIN_PRIORITY, min(priority, MAX_PRIORITY))
+
 def migrate_job_metadata(metadata: list[Any]) -> JobMetadata:
   if len(metadata) == 6:
     metadata = [*metadata, '']
-  return JobMetadata(*metadata)
+  job_metadata = JobMetadata(*metadata)
+  return job_metadata._replace(priority=clamp_priority(job_metadata.priority))
 
 class MinirayResultHeader(NamedTuple):
   job: str
@@ -254,7 +259,7 @@ class Executor(BaseExecutor):
     self.executor = socket.gethostname()
     job_metadata = JobMetadata(
       True,
-      min(self.config.priority, MAX_PRIORITY),
+      clamp_priority(self.config.priority),
       self.codedir,
       self.executor,
       self.config.limits.asdict(),

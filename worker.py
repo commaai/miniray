@@ -48,7 +48,8 @@ from miniray.lib.helpers import (
 )
 from miniray.lib.uv import sync_venv_cache, cleanup_venvs, populate_venv_cache_from_disk, pycache_dir_for_venv
 from miniray.executor import (
-  MinirayResultHeader, JobMetadata, TaskRecord, TaskState, get_metadata_key, get_tasks_key, migrate_job_metadata,
+  MIN_PRIORITY, MinirayResultHeader, JobMetadata, TaskRecord, TaskState, clamp_priority, get_metadata_key,
+  get_tasks_key, migrate_job_metadata,
 )
 
 
@@ -431,15 +432,16 @@ class Task:
 # For example: if we have weights [1, 100, 1000] and N = 10, we find x = 1250
 # to get weights = [0.1, 0.1, 0.8], which satisfies all(W >= 1 / N) and sum(W) == 1.
 def get_job_intervals(raw_weights: list[int], n_workers: int) -> list[float]:
-  weights = all_weights = np.array(raw_weights[:n_workers])  # max of N jobs at once
+  weights = all_weights = np.maximum(MIN_PRIORITY, raw_weights[:n_workers])  # max of N jobs at once
   x = 0
-  while sum(weights) / n_workers > x + 1e-7:  # small epsilon to fix rounding errors
+  while len(weights) and sum(weights) / n_workers > x + 1e-7:  # small epsilon to fix rounding errors
     x = sum(weights) / n_workers  # set x to its lower bound
     n_workers -= sum(weights / x < 1)  # weights < 1/N get clamped, remove from N and weights
     weights = weights[weights / x >= 1]
 
-  weights = np.maximum(1, all_weights / x)
+  weights = np.maximum(1, all_weights / x) if x > 0 else np.ones_like(all_weights, dtype=float)
   weights = np.cumsum(weights / weights.sum())
+  weights[-1] = 1.0
   return weights.tolist()
 
 # group jobs by job_group so they share a scheduling slot (priority = max in the group)
@@ -465,9 +467,9 @@ def get_globally_scheduled_group(r_master: StrictRedis,
     return None
 
   p = active_workers.index(active_key) / len(active_workers)  # p is a point in [0, 1)
-  group_weights = [max(job_metadatas[j].priority for j in groups[g]) for g in group_names]
+  group_weights = [clamp_priority(max(job_metadatas[j].priority for j in groups[g])) for g in group_names]
   group_intervals = get_job_intervals(group_weights, len(active_workers))
-  group_index = next(i for i, end in enumerate(group_intervals) if end >= p + 1e-7)
+  group_index = next((i for i, end in enumerate(group_intervals) if end >= p + 1e-7), len(group_intervals) - 1)
   return group_names[group_index]
 
 def get_randomly_scheduled_group(groups: dict[str, list[str]],
@@ -480,7 +482,7 @@ def get_randomly_scheduled_group(groups: dict[str, list[str]],
   if not groups:
     return None
   group_names = list(groups.keys())
-  group_weights = [max(job_metadatas[j].priority for j in groups[g]) for g in group_names]
+  group_weights = [clamp_priority(max(job_metadatas[j].priority for j in groups[g])) for g in group_names]
   return random.choices(group_names, weights=group_weights, k=1)[0]
 
 def update_job_metadatas(r_master: StrictRedis, jobs: list[str],
