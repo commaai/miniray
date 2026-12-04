@@ -58,6 +58,9 @@ DEBUG = os.getenv("DEBUG_WORKER", None)
 REDIS_HOST = os.getenv('REDIS_HOST', 'redis.comma.internal')
 PIPELINE_QUEUE = os.getenv('PIPELINE_QUEUE', 'local'+"-"+HOST_NAME)   # override this in systemd
 SLEEP_TIME_MAX = int(os.getenv('SLEEP_TIME_MAX', '2'))
+MIN_PRIORITY = 1
+# Extreme priorities cause inefficient context switching between jobs.
+MAX_PRIORITY = 20
 SIGKILL_GRACE_SECONDS = 60
 
 EMPTY_DIR = Path("/tmp/empty")  # Run worker_task.py from an empty directory so relative path lookups don't hit code.nfs
@@ -495,7 +498,8 @@ def update_job_metadatas(r_master: StrictRedis, jobs: list[str],
         raw_metadata = cast(bytes, r_master.get(get_metadata_key(job)))
         if raw_metadata is None:
           raise ValueError("No metadata found in redis")
-        job_metadatas[job] = migrate_job_metadata(json.loads(raw_metadata))
+        metadata = migrate_job_metadata(json.loads(raw_metadata))
+        job_metadatas[job] = metadata._replace(priority=max(MIN_PRIORITY, min(metadata.priority, MAX_PRIORITY)))
         job_errors[job] = None
       except Exception as e:
         job_metadatas[job] = JobMetadata(False, 1, "", "", Limits().asdict(), {}, "")
