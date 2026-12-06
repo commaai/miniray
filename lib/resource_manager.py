@@ -255,7 +255,7 @@ class ResourceManager():
         mem_info = pynvml.nvmlDeviceGetMemoryInfo(gpu_dev)
         is_small = "T600" in pynvml.nvmlDeviceGetName(gpu_dev)
         gpu_info.append(GPUInfo(index=i, memory=mem_info.total, bus_id=pci_info.busId, small=is_small, handle=gpu_dev))
-    except pynvml.NVMLError_LibraryNotFound:  # ty: ignore[unresolved-attribute]
+    except pynvml.NVMLError_LibraryNotFound:  # ty: ignore
       print("WARNING: NVML shared library not found, running without GPUs")
       return []
     return gpu_info
