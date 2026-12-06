@@ -46,7 +46,9 @@ from miniray.lib.helpers import (
   Limits, error_desc, GB_TO_BYTES, MAX_WORKER_LOOP_SECONDS, TASK_TIMEOUT_GRACE_SECONDS, JOB_CACHE_SIZE,
   get_exception_details,
 )
-from miniray.lib.uv import sync_venv_cache, cleanup_venvs, populate_venv_cache_from_disk, pycache_dir_for_venv
+from miniray.lib.uv import (
+  sync_venv_cache, cleanup_venvs, populate_venv_cache_from_disk, pycache_dir_for_venv, venv_name_for_codedir,
+)
 from miniray.executor import (
   MinirayResultHeader, JobMetadata, TaskRecord, TaskState, get_metadata_key, get_tasks_key, migrate_job_metadata,
 )
@@ -150,7 +152,8 @@ class Task:
 
   def __init__(self, task: TaskRecord, limits: Limits, proc_index: int,
                resource_manager: ResourceManager, r_master: StrictRedis, r_results: StrictRedis,
-               job_metadata: JobMetadata, job_error: tuple[str, str] | None, venv_cache: LRU[str, str], triton_client):
+               job_metadata: JobMetadata, job_error: tuple[str, str] | None, venv_cache: LRU[str, str],
+               venv_key: str, triton_client):
     self.task = task
     self.limits = limits
     self.proc_index = proc_index
@@ -159,6 +162,7 @@ class Task:
     self.r_results = r_results
     self.job_metadata = job_metadata
     self.venv_cache = venv_cache
+    self.venv_key = venv_key
     self.triton_client = triton_client
 
     self.proc: Optional[subprocess.Popen] = None
@@ -238,7 +242,7 @@ class Task:
         **os.environ,
         'NO_PROGRESS': '1',
         'CUPY_CACHE_DIR': str(CUPY_CACHE_DIR),
-        'PYTHONPYCACHEPREFIX': str(pycache_dir_for_venv(self.job, TASK_UID)),
+        'PYTHONPYCACHEPREFIX': str(pycache_dir_for_venv(self.venv_key, TASK_UID)),
         'CUDA_VISIBLE_DEVICES': ','.join(cuda_visible_devices),
         'USER': 'batman',
         'HOME': '/home/batman',
@@ -257,7 +261,7 @@ class Task:
         'PWD': str(EMPTY_DIR),
         **self.job_metadata.env,
       }
-      python3_exe = str(Path(self.venv_cache[self.job]) / "bin/python3")
+      python3_exe = str(Path(self.venv_cache[self.venv_key]) / "bin/python3")
 
       p_args = [python3_exe, str(SCRIPT_DIR / "lib/worker_task.py")]
       if DEBUG: print("[worker]", " ".join(p_args))
@@ -487,10 +491,12 @@ def get_randomly_scheduled_group(groups: dict[str, list[str]],
   return random.choices(group_names, weights=group_weights, k=1)[0]
 
 def update_job_metadatas(r_master: StrictRedis, jobs: list[str],
-  job_metadatas: LRU[str, JobMetadata], job_errors: LRU[str, tuple[str, str] | None]):
+  job_metadatas: LRU[str, JobMetadata], job_errors: LRU[str, tuple[str, str] | None],
+  job_venv_keys: LRU[str, str]):
   for job in set(job_metadatas.keys()) - set(jobs):
     del job_metadatas[job]
     job_errors.pop(job, None)
+    job_venv_keys.pop(job, None)
 
   for job in jobs:
     if job not in job_metadatas:
@@ -501,14 +507,16 @@ def update_job_metadatas(r_master: StrictRedis, jobs: list[str],
         metadata = migrate_job_metadata(json.loads(raw_metadata))
         job_metadatas[job] = metadata._replace(priority=max(MIN_PRIORITY, min(metadata.priority, MAX_PRIORITY)))
         job_errors[job] = None
+        job_venv_keys[job] = venv_name_for_codedir(metadata.codedir)
       except Exception as e:
         job_metadatas[job] = JobMetadata(False, 1, "", "", Limits().asdict(), {}, "")
         job_errors[job] = ("JobMetadataError", f"{job}: {error_desc(e)}")
+        job_venv_keys[job] = ""
 
 def get_task(resource_manager: ResourceManager, r_master: StrictRedis,
   r_results: StrictRedis, r_claimed: StrictRedis, job: str,
   job_metadatas: LRU[str, JobMetadata], job_errors: LRU[str, tuple[str, str] | None],
-  venvs: LRU[str, str], proc_index: int, triton_client) -> Optional[Task]:
+  venvs: LRU[str, str], job_venv_keys: LRU[str, str], proc_index: int, triton_client) -> Optional[Task]:
   limits = Limits(**job_metadatas[job].limits)
   temp_key = f"{job}-pending"
   try:
@@ -544,32 +552,39 @@ def get_task(resource_manager: ResourceManager, r_master: StrictRedis,
 
   return Task(
     record, limits, proc_index, resource_manager, r_master, r_results,
-    job_metadatas[job], job_errors.get(job), venvs, triton_client)
+    job_metadatas[job], job_errors.get(job), venvs, job_venv_keys[job], triton_client)
 
 
 def sig_callback(signal):
   print(f"[worker] cleaning up on signal: {signal} ...")
 
-def sync_venv_cache_and_cleanup(job: str, codedir: str, venv_cache: LRU[str, str]):
-  venv_path = str(sync_venv_cache(codedir, TASK_UID, job))
-  cleanup_venvs(TASK_UID, keep_venvs=list(venv_cache.keys())+[job,])
+def sync_venv_cache_and_cleanup(venv_key: str, codedir: str, keep_venvs: list[str]):
+  venv_path = str(sync_venv_cache(codedir, TASK_UID, venv_key))
+  cleanup_venvs(TASK_UID, keep_venvs=keep_venvs)
   return venv_path
 
-def ensure_venvs(jobs: list[str], job_metadatas: LRU[str, JobMetadata], job_errors: LRU[str, tuple[str, str] | None],
-                 venv_cache: LRU[str, str], pending: dict[str, Future], executor: ThreadPoolExecutor):
-  for job in list(pending):
-    if pending[job].done():
+def ensure_venvs(jobs: list[str], job_metadatas: LRU[str, JobMetadata], job_venv_keys: LRU[str, str],
+                 job_errors: LRU[str, tuple[str, str] | None], venv_cache: LRU[str, str],
+                 pending: dict[str, Future], executor: ThreadPoolExecutor):
+  for venv_key in list(pending):
+    if pending[venv_key].done():
       try:
-        venv_cache[job] = pending.pop(job).result()
+        venv_cache[venv_key] = pending.pop(venv_key).result()
       except Exception as e:
-        job_errors[job] = ("VenvSyncError", f"Failed to sync venv for job {job}: {error_desc(e)}")
-        venv_cache[job] = ""
-        print(f"[worker] venv sync failed for job {job}: {e}")
+        for job in jobs:
+          if job_venv_keys.get(job) == venv_key:
+            job_errors[job] = ("VenvSyncError", f"Failed to sync venv for job {job}: {error_desc(e)}")
+        print(f"[worker] venv sync failed for {venv_key}: {e}")
   for job in jobs:
-    if job in venv_cache:
-      pass
+    if job_errors.get(job) is not None:
+      continue
+    venv_key = job_venv_keys[job]
+    if venv_key in venv_cache:
+      _ = venv_cache[venv_key]
     elif len(pending) == 0: # sync and cleanup is not thread-safe, can only do one at a time
-      pending[job] = executor.submit(sync_venv_cache_and_cleanup, job, job_metadatas[job].codedir, venv_cache)
+      keep_venvs = list(venv_cache.keys()) + [venv_key]
+      pending[venv_key] = executor.submit(
+        sync_venv_cache_and_cleanup, venv_key, job_metadatas[job].codedir, keep_venvs)
 
 
 def main():
@@ -587,6 +602,7 @@ def main():
   pending_venv_syncs: dict[str, Future] = {}
   job_metadatas: LRU[str, JobMetadata] = LRU(JOB_CACHE_SIZE)
   job_errors: LRU[str, tuple[str, str] | None] = LRU(JOB_CACHE_SIZE)
+  job_venv_keys: LRU[str, str] = LRU(JOB_CACHE_SIZE)
 
   print(f"[worker] REDIS:                 {REDIS_HOST}")
   print(f"[worker] QUEUE:                 {PIPELINE_QUEUE}")
@@ -640,7 +656,7 @@ def main():
       all_keys = cast(list[bytes], r_master.keys(f"*{PIPELINE_QUEUE}"))
       job_keys = [key.decode() for key in all_keys if b":" not in key]
       jobs = sorted(job_keys)[:JOB_CACHE_SIZE]
-      update_job_metadatas(r_master, jobs, job_metadatas, job_errors)
+      update_job_metadatas(r_master, jobs, job_metadatas, job_errors, job_venv_keys)
       filtered_jobs = []
       for j in jobs:
         whitelist = job_metadatas[j].limits.get('node_whitelist')
@@ -651,7 +667,7 @@ def main():
       current_group = get_globally_scheduled_group(r_master, groups, job_metadatas)
       timings['redis_sched'] = time.perf_counter() - t0
 
-      ensure_venvs(jobs, job_metadatas, job_errors, venvs, pending_venv_syncs, venv_executor)
+      ensure_venvs(jobs, job_metadatas, job_venv_keys, job_errors, venvs, pending_venv_syncs, venv_executor)
 
       for i, proc in procs.items():
         if time.perf_counter() - worker_loop_start > MAX_WORKER_LOOP_SECONDS:
@@ -684,21 +700,29 @@ def main():
 
         task = None
         if current_group is not None:
-          ready_jobs = [j for j in groups[current_group] if j in venvs]
+          ready_jobs = [
+            j for j in groups[current_group] if job_errors.get(j) is not None or job_venv_keys.get(j) in venvs
+          ]
           if ready_jobs:
             job = random.choice(ready_jobs)
             t0 = time.perf_counter()
             task = get_task(
-              rm, r_master, r_results, r_claimed, job, job_metadatas, job_errors, venvs, i, triton_client)
+              rm, r_master, r_results, r_claimed, job, job_metadatas, job_errors, venvs, job_venv_keys,
+              i, triton_client)
             timings['get_task'] += time.perf_counter() - t0
         if task is None:
-          ready_groups = {g: [j for j in js if j in venvs] for g, js in groups.items()}
+          ready_groups = {
+            g: [j for j in js if job_errors.get(j) is not None or job_venv_keys.get(j) in venvs]
+            for g, js in groups.items()
+          }
           ready_groups = {g: js for g, js in ready_groups.items() if js}
           group = get_randomly_scheduled_group(ready_groups, job_metadatas)
           if group is not None:
             job = random.choice(ready_groups[group])
             t0 = time.perf_counter()
-            task = get_task(rm, r_master, r_results, r_claimed, job, job_metadatas, job_errors, venvs, i, triton_client)
+            task = get_task(
+              rm, r_master, r_results, r_claimed, job, job_metadatas, job_errors, venvs, job_venv_keys,
+              i, triton_client)
             timings['get_task'] += time.perf_counter() - t0
         if task is None:
           continue
