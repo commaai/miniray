@@ -512,7 +512,7 @@ def get_task(resource_manager: ResourceManager, r_master: StrictRedis,
   limits = Limits(**job_metadatas[job].limits)
   temp_key = f"{job}-pending"
   try:
-    resource_manager.consume(limits, job, task_uuid=temp_key)
+    resource_manager.consume(limits, job_metadatas[job].job_group or job, task_uuid=temp_key)
   except ResourceLimitError as e:
     print(f"[worker] {MINIRAY_TARGET_NAME} resource limit: {error_desc(e)}")
     return None
