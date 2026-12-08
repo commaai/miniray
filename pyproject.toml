@@ -39,12 +39,6 @@ only-include = [
   "miniray/lib",
 ]
 
-[tool.hatch.build.targets.wheel.hooks.custom]
-path = "miniray/hatch_build.py"
-
-[tool.uv]
-cache-keys = [{ file = "pyproject.toml" }, { file = "miniray/hatch_build.py" }, { file = "miniray/lib/_cgspawn.c" }]
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
@@ -56,4 +50,4 @@ target-version="py312"
 exclude = ["miniray"]
 
 [tool.ty.src]
-exclude = ["miniray", "hatch_build.py"]
+exclude = ["miniray"]

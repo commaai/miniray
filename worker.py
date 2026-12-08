@@ -264,9 +264,7 @@ class Task:
 
       t0 = time.perf_counter()
       stdin_file = self.tmp_dir / "stdin"
-      with stdin_file.open('wb') as f:
-        f.write(self.pickled_fn)
-        f.write(self.pickled_args)
+      stdin_file.write_bytes(self.pickled_fn + self.pickled_args)
       with stdin_file.open('rb') as stdin, self.stdout_file.open('wb') as stdout, self.stderr_file.open('wb') as stderr:
         self.proc = cgroup_spawn(
           self.cgroup_name, p_args,
@@ -708,8 +706,6 @@ def main():
           backoff.reset()
         else:
           task.finish()
-          if task.alloc_id is not None:
-            cgroup_delete(task.cgroup_name, recursive=True)
         timings['start_task'] += time.perf_counter() - t0
         last_init_timings = task.init_timings
   except GPUHealthError:
@@ -722,11 +718,8 @@ def main():
   finally:
     # send sigterm to all remaining processes
     for proc in procs.values():
-      if proc and proc.proc and proc.proc.returncode is None:
-        try:
-          os.killpg(proc.proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-          pass
+      if proc and proc.proc:
+        os.killpg(proc.proc.pid, signal.SIGTERM)
 
     # wait for tasks to finish
     while any(procs.values()):

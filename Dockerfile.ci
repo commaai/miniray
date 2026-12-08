@@ -12,7 +12,7 @@ COPY . /app/miniray
 COPY pyproject.toml /app/pyproject.toml
 
 RUN bash /app/miniray/setup_isolation.sh
-RUN uv lock && uv pip install --system -r pyproject.toml --all-extras && uv pip install --system --no-deps /app/miniray
+RUN uv lock && uv pip install --system -r pyproject.toml --all-extras
 RUN mkdir /code.nfs
 RUN ln -s /app /code.nfs/xx
 
