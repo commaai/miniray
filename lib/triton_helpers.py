@@ -12,6 +12,7 @@ from typing import Any, Callable, Optional, TypedDict
 from redis import StrictRedis
 from tenacity import retry, stop_after_attempt, stop_after_delay, wait_fixed, wait_random
 from tritonclient.http import InferenceServerClient
+from tritonclient.grpc import InferenceServerClient as GrpcInferenceServerClient
 from tritonclient.utils import InferenceServerException
 
 TRITON_REDIS_HOST = os.getenv('TRITON_REDIS_HOST', '127.0.0.1')
@@ -51,14 +52,19 @@ def get_triton_inference_stats(client: InferenceServerClient):
   return client.get_inference_statistics()['model_stats']
 
 @retry(stop=stop_after_attempt(3), wait=wait_random(1, 2), reraise=True)
-def load_triton_model(client: InferenceServerClient, model: str, config: ModelConfig, load_timeout = 60):
+def load_triton_model(client: InferenceServerClient, model: str, config: ModelConfig, load_timeout = 60,
+                      *, grpc_address: str | None = None):
   if _is_model_loading(client, model):
     deadline = time.perf_counter() + load_timeout
     while time.perf_counter() < deadline and _is_model_loading(client, model):
       time.sleep(min(5, load_timeout))
     assert client.is_model_ready(model)
     return
-  return client.load_model(model, config=json.dumps(config))
+  if grpc_address is None:
+    return client.load_model(model, config=json.dumps(config))
+  # HTTP model loading blocks its event loop throughout initialization/compilation
+  with GrpcInferenceServerClient(grpc_address) as grpc_client:
+    return grpc_client.load_model(model, config=json.dumps(config), client_timeout=10*60)
 
 def setup_triton_model(func: Callable[..., ModelConfig]):
   @wraps(func)
@@ -66,7 +72,8 @@ def setup_triton_model(func: Callable[..., ModelConfig]):
     client: InferenceServerClient,
     model: str,
     redis: Optional[StrictRedis] = None,
-    load_timeout = 60) -> None:
+    load_timeout = 60,
+    grpc_address: str | None = None) -> None:
       model_dir = TRITON_MODEL_REPOSITORY / model / '1'
       if client.is_model_ready(model):  # if the model is already loaded, bump the mtime and return
         mtime = time.time()
@@ -81,7 +88,7 @@ def setup_triton_model(func: Callable[..., ModelConfig]):
         shutil.rmtree(model_dir, ignore_errors=True)
         model_dir.mkdir(parents=True, exist_ok=True)
         config = func(*self, model_dir)
-        load_triton_model(client, model, config, load_timeout=load_timeout)
+        load_triton_model(client, model, config, load_timeout=load_timeout, grpc_address=grpc_address)
         assert client.is_model_ready(model)
   return wrapper
 
