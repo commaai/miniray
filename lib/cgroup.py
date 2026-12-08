@@ -1,9 +1,15 @@
+import grp
 import os
+import subprocess
 import time
 from itertools import count
 from pathlib import Path
+from typing import BinaryIO
+
+import _miniray_cgspawn
 
 CGROUP_DELETE_RETRIES = 5
+
 
 def _get_cgroup_path(name: str) -> Path:
   return Path("/sys/fs/cgroup") / name
@@ -66,12 +72,6 @@ def cgroup_set_memory_limit(name: str, limit_in_bytes: int) -> None:
     f.write("0")
 
 
-def cgroup_add_pid(name: str, pid: int) -> None:
-  cgroup_path = _get_cgroup_path(name)
-  with (cgroup_path / "cgroup.procs").open("w") as f:
-    f.write(str(pid))
-
-
 def cgroup_kill(name: str) -> None:
   cgroup_path = _get_cgroup_path(name)
   with (cgroup_path / "cgroup.kill").open("w") as f:
@@ -98,3 +98,49 @@ def cgroup_clear_all_children(name: str) -> None:
           if e.errno != 16 or attempt >= CGROUP_DELETE_RETRIES:  # errno 16 = device or resource busy, try again
             raise
           time.sleep(1)
+
+
+class CgroupProcess:
+  def __init__(self, pid: int, args: list[str]):
+    self.pid = pid
+    self.args = args
+    self.returncode: int | None = None
+
+  def poll(self) -> int | None:
+    if self.returncode is None:
+      pid, status = os.waitpid(self.pid, os.WNOHANG)
+      if pid == self.pid:
+        self.returncode = os.waitstatus_to_exitcode(status)
+    return self.returncode
+
+  def wait(self, timeout: float | None = None) -> int:
+    if self.returncode is None and timeout is None:
+      _, status = os.waitpid(self.pid, 0)
+      self.returncode = os.waitstatus_to_exitcode(status)
+    deadline = time.monotonic() + (timeout or 0)
+    while self.poll() is None:
+      if time.monotonic() >= deadline:
+        raise subprocess.TimeoutExpired(self.args, timeout or 0)
+      time.sleep(0.01)
+    assert self.returncode is not None
+    return self.returncode
+
+
+def cgroup_spawn(
+  name: str, args: list[str], *, user: int, group: int, extra_groups: list[str],
+  cwd: str, env: dict[str, str], stdin: BinaryIO, stdout: BinaryIO, stderr: BinaryIO,
+) -> CgroupProcess:
+  extra_gids = [grp.getgrnam(g).gr_gid for g in extra_groups]
+  envp = []
+  for k, v in env.items():
+    if "=" in k:
+      raise ValueError(f"illegal environment variable name: {k!r}")
+    envp.append(f"{k}={v}")
+
+  cgfd = os.open(_get_cgroup_path(name), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+  try:
+    pid = _miniray_cgspawn.spawn(
+      cgfd, args, envp, cwd, user, group, extra_gids, stdin.fileno(), stdout.fileno(), stderr.fileno())
+  finally:
+    os.close(cgfd)
+  return CgroupProcess(pid, args)
