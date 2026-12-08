@@ -62,8 +62,7 @@ def load_triton_model(client: InferenceServerClient, model: str, config: ModelCo
     return
   if grpc_address is None:
     return client.load_model(model, config=json.dumps(config))
-  # HTTP model loading blocks its event loop throughout initialization/compilation,
-  # also stalling unrelated inference requests assigned to that HTTP worker.
+  # HTTP model loading blocks its event loop throughout initialization/compilation
   with GrpcInferenceServerClient(grpc_address) as grpc_client:
     return grpc_client.load_model(model, config=json.dumps(config), client_timeout=10*60)
 
