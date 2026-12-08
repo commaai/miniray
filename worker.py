@@ -32,7 +32,7 @@ from tritonclient.http import InferenceServerClient
 
 from miniray.lib.cgroup import (
   cgroup_create, cgroup_set_subcontrollers, cgroup_set_memory_limit, cgroup_set_numa_nodes,
-  cgroup_add_pid, cgroup_kill, cgroup_delete, cgroup_clear_all_children, cgroup_is_populated,
+  cgroup_spawn, CgroupProcess, cgroup_kill, cgroup_delete, cgroup_clear_all_children, cgroup_is_populated,
 )
 from miniray.lib.sig_term_handler import SigTermHandler
 from miniray.lib.resource_manager import ResourceManager, ResourceLimitError, GPUHealthError
@@ -135,7 +135,7 @@ def cleanup_shm_by_gid(alloc_id, triton_client, gid):
     shutil.rmtree(tmp_dir)
 
 class Task:
-  proc: Optional[subprocess.Popen]
+  proc: Optional[CgroupProcess]
   alloc_id: Optional[str]
   task_gid: int
   cgroup_name: str
@@ -161,7 +161,7 @@ class Task:
     self.venv_cache = venv_cache
     self.triton_client = triton_client
 
-    self.proc: Optional[subprocess.Popen] = None
+    self.proc: Optional[CgroupProcess] = None
     self.alloc_id: Optional[str] = None
     self._reaped = False
     self._timed_out = False
@@ -264,15 +264,14 @@ class Task:
 
       t0 = time.perf_counter()
       with self.stdout_file.open('wb') as stdout, self.stderr_file.open('wb') as stderr:
-        self.proc = subprocess.Popen(
-          p_args, user=TASK_UID, group=self.task_gid, extra_groups=task_extra_groups, cwd=str(EMPTY_DIR), env=p_env,
-          start_new_session=True, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr)
-      cgroup_add_pid(self.cgroup_name, self.proc.pid)
+        self.proc = cgroup_spawn(
+          self.cgroup_name, p_args,
+          user=TASK_UID, group=self.task_gid, extra_groups=task_extra_groups,
+          cwd=str(EMPTY_DIR), env=p_env, stdout=stdout, stderr=stderr)
       assert self.proc.stdin is not None
-      stdin = cast(BinaryIO, self.proc.stdin)
-      stdin.write(self.pickled_fn)
-      stdin.write(self.pickled_args)
-      stdin.close()
+      self.proc.stdin.write(self.pickled_fn)
+      self.proc.stdin.write(self.pickled_args)
+      self.proc.stdin.close()
       self.proc.stdin = None
       self.init_timings["popen"] = time.perf_counter() - t0
       return True
