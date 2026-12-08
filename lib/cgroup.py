@@ -1,23 +1,32 @@
 import ctypes
 import grp
-import json
 import os
 import signal
-import sys
+import subprocess
 import time
 from itertools import count
 from pathlib import Path
+from typing import BinaryIO
 
 CGROUP_DELETE_RETRIES = 5
-CLONE_INTO_CGROUP = 0x200000000
-SYS_CLONE3 = 435
+POSIX_SPAWN_SETSIGDEF = 0x04
+POSIX_SPAWN_SETSID = 0x80
+POSIX_SPAWN_SETCGROUP = 0x100
+
+_libc = ctypes.CDLL(None)
 
 
-class _CloneArgs(ctypes.Structure):
-  _fields_ = [(f, ctypes.c_uint64) for f in (
-    "flags", "pidfd", "child_tid", "parent_tid", "exit_signal",
-    "stack", "stack_size", "tls", "set_tid", "set_tid_size", "cgroup",
-  )]
+def _check(err: int) -> None:
+  if err != 0:
+    raise OSError(err, os.strerror(err))
+
+
+def _c_str_array(items: list[str]):
+  arr = (ctypes.c_char_p * (len(items) + 1))()
+  for i, s in enumerate(items):
+    arr[i] = os.fsencode(s)
+  return arr
+
 
 def _get_cgroup_path(name: str) -> Path:
   return Path("/sys/fs/cgroup") / name
@@ -108,52 +117,75 @@ def cgroup_clear_all_children(name: str) -> None:
           time.sleep(1)
 
 
-def cgroup_exec_args(
-  name: str, uid: int, gid: int, extra_groups: list[str], env_file: Path, cmd: list[str],
-) -> list[str]:
+class CgroupProcess:
+  def __init__(self, pid: int, args: list[str], stdin: BinaryIO):
+    self.pid = pid
+    self.args = args
+    self.stdin: BinaryIO | None = stdin
+    self.returncode: int | None = None
+
+  def poll(self) -> int | None:
+    if self.returncode is None:
+      pid, status = os.waitpid(self.pid, os.WNOHANG)
+      if pid == self.pid:
+        self.returncode = os.waitstatus_to_exitcode(status)
+    return self.returncode
+
+  def wait(self, timeout: float | None = None) -> int:
+    if timeout is None and self.returncode is None:
+      _, status = os.waitpid(self.pid, 0)
+      self.returncode = os.waitstatus_to_exitcode(status)
+      return self.returncode
+    deadline = time.monotonic() + (timeout or 0)
+    while self.poll() is None:
+      if time.monotonic() >= deadline:
+        raise subprocess.TimeoutExpired(self.args, timeout or 0)
+      time.sleep(0.01)
+    assert self.returncode is not None
+    return self.returncode
+
+
+def cgroup_spawn(
+  name: str, args: list[str], *, user: int, group: int, extra_groups: list[str],
+  cwd: str, env: dict[str, str], stdout: BinaryIO, stderr: BinaryIO,
+) -> CgroupProcess:
   extra_gids = ",".join(str(grp.getgrnam(g).gr_gid) for g in extra_groups)
-  return [sys.executable, "-IS", str(Path(__file__).resolve()), str(_get_cgroup_path(name)),
-          str(uid), str(gid), extra_gids, str(env_file), *cmd]
+  cmd = ["/usr/bin/setpriv", f"--reuid={user}", f"--regid={group}",
+         f"--groups={extra_gids}" if extra_gids else "--clear-groups", "--", *args]
+  envp = [f"{k}={v}" for k, v in env.items()]
 
+  attr = (ctypes.c_uint64 * 64)()
+  actions = (ctypes.c_uint64 * 16)()
+  sigset = (ctypes.c_uint64 * 16)()
+  cgfd = os.open(_get_cgroup_path(name), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+  r_fd, w_fd = os.pipe()
+  _check(_libc.posix_spawnattr_init(attr))
+  _check(_libc.posix_spawn_file_actions_init(actions))
+  try:
+    _libc.sigemptyset(sigset)
+    for sig in (signal.SIGPIPE, signal.SIGXFSZ, signal.SIGXCPU):
+      _libc.sigaddset(sigset, int(sig))
+    _check(_libc.posix_spawnattr_setsigdefault(attr, sigset))
+    _check(_libc.posix_spawnattr_setcgroup_np(attr, cgfd))
+    _check(_libc.posix_spawnattr_setflags(
+      attr, ctypes.c_short(POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID | POSIX_SPAWN_SETCGROUP)))
 
-def _cgroup_exec(cg: str, uid: int, gid: int, extra_gids: list[int], env_file: str, cmd: list[str]) -> None:
-  env_path = Path(env_file)
-  env = json.loads(env_path.read_text())
-  env_path.unlink(missing_ok=True)
-  cgfd = os.open(cg, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-  libc = ctypes.CDLL(None, use_errno=True)
-  libc.syscall.restype = ctypes.c_long
-  cargs = _CloneArgs(flags=CLONE_INTO_CGROUP, exit_signal=signal.SIGCHLD, cgroup=cgfd)
-  pid = libc.syscall(ctypes.c_long(SYS_CLONE3), ctypes.byref(cargs), ctypes.c_size_t(ctypes.sizeof(cargs)))
-  if pid < 0:
-    raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
-  if pid == 0:
-    try:
-      signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-      signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-      os.setgroups(extra_gids)
-      os.setgid(gid)
-      os.setuid(uid)
-      os.execve(cmd[0], cmd, env)
-    except BaseException as e:
-      sys.stderr.write(f"{type(e).__name__}: {e}\n")
-      sys.stderr.flush()
-    finally:
-      os._exit(127)
-  libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE=0
-  os.close(cgfd)
-  os.close(0)
-  signal.signal(signal.SIGTERM, signal.SIG_IGN)
-  _, st = os.waitpid(pid, 0)
-  if os.WIFSIGNALED(st):
-    sig = os.WTERMSIG(st)
-    if sig != signal.SIGKILL:
-      signal.signal(sig, signal.SIG_DFL)
-    os.kill(os.getpid(), sig)
-    os._exit(128 + sig)
-  os._exit(os.WEXITSTATUS(st))
+    _check(_libc.posix_spawn_file_actions_adddup2(actions, r_fd, 0))
+    _check(_libc.posix_spawn_file_actions_adddup2(actions, stdout.fileno(), 1))
+    _check(_libc.posix_spawn_file_actions_adddup2(actions, stderr.fileno(), 2))
+    _check(_libc.posix_spawn_file_actions_addclosefrom_np(actions, 3))
+    _check(_libc.posix_spawn_file_actions_addchdir_np(actions, os.fsencode(cwd)))
 
+    pid = ctypes.c_int()
+    _check(_libc.posix_spawn(
+      ctypes.byref(pid), os.fsencode(cmd[0]), actions, attr, _c_str_array(cmd), _c_str_array(envp)))
+  except BaseException:
+    os.close(w_fd)
+    raise
+  finally:
+    os.close(r_fd)
+    os.close(cgfd)
+    _libc.posix_spawn_file_actions_destroy(actions)
+    _libc.posix_spawnattr_destroy(attr)
 
-if __name__ == "__main__":
-  _cg, _uid, _gid, _extra, _env_file, *_cmd = sys.argv[1:]
-  _cgroup_exec(_cg, int(_uid), int(_gid), [int(g) for g in _extra.split(",") if g], _env_file, _cmd)
+  return CgroupProcess(pid.value, args, os.fdopen(w_fd, "wb"))
