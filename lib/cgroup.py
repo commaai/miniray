@@ -1,5 +1,6 @@
 import ctypes
 import grp
+import json
 import os
 import signal
 import sys
@@ -79,12 +80,6 @@ def cgroup_set_memory_limit(name: str, limit_in_bytes: int) -> None:
     f.write("0")
 
 
-def cgroup_add_pid(name: str, pid: int) -> None:
-  cgroup_path = _get_cgroup_path(name)
-  with (cgroup_path / "cgroup.procs").open("w") as f:
-    f.write(str(pid))
-
-
 def cgroup_kill(name: str) -> None:
   cgroup_path = _get_cgroup_path(name)
   with (cgroup_path / "cgroup.kill").open("w") as f:
@@ -113,13 +108,18 @@ def cgroup_clear_all_children(name: str) -> None:
           time.sleep(1)
 
 
-def cgroup_exec_args(name: str, uid: int, gid: int, extra_groups: list[str], cmd: list[str]) -> list[str]:
+def cgroup_exec_args(
+  name: str, uid: int, gid: int, extra_groups: list[str], env_file: Path, cmd: list[str],
+) -> list[str]:
   extra_gids = ",".join(str(grp.getgrnam(g).gr_gid) for g in extra_groups)
   return [sys.executable, "-IS", str(Path(__file__).resolve()), str(_get_cgroup_path(name)),
-          str(uid), str(gid), extra_gids, *cmd]
+          str(uid), str(gid), extra_gids, str(env_file), *cmd]
 
 
-def _cgroup_exec(cg: str, uid: int, gid: int, extra_gids: list[int], cmd: list[str]) -> None:
+def _cgroup_exec(cg: str, uid: int, gid: int, extra_gids: list[int], env_file: str, cmd: list[str]) -> None:
+  env_path = Path(env_file)
+  env = json.loads(env_path.read_text())
+  env_path.unlink(missing_ok=True)
   cgfd = os.open(cg, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
   libc = ctypes.CDLL(None, use_errno=True)
   libc.syscall.restype = ctypes.c_long
@@ -128,24 +128,32 @@ def _cgroup_exec(cg: str, uid: int, gid: int, extra_gids: list[int], cmd: list[s
   if pid < 0:
     raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
   if pid == 0:
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-    os.setgroups(extra_gids)
-    os.setgid(gid)
-    os.setuid(uid)
-    os.execv(cmd[0], cmd)
+    try:
+      signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+      signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+      os.setgroups(extra_gids)
+      os.setgid(gid)
+      os.setuid(uid)
+      os.execve(cmd[0], cmd, env)
+    except BaseException as e:
+      sys.stderr.write(f"{type(e).__name__}: {e}\n")
+      sys.stderr.flush()
+    finally:
+      os._exit(127)
+  libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE=0
   os.close(cgfd)
   os.close(0)
   signal.signal(signal.SIGTERM, signal.SIG_IGN)
   _, st = os.waitpid(pid, 0)
   if os.WIFSIGNALED(st):
     sig = os.WTERMSIG(st)
-    if sig not in (signal.SIGKILL, signal.SIGSTOP):
+    if sig != signal.SIGKILL:
       signal.signal(sig, signal.SIG_DFL)
     os.kill(os.getpid(), sig)
+    os._exit(128 + sig)
   os._exit(os.WEXITSTATUS(st))
 
 
 if __name__ == "__main__":
-  _cg, _uid, _gid, _extra, *_cmd = sys.argv[1:]
-  _cgroup_exec(_cg, int(_uid), int(_gid), [int(g) for g in _extra.split(",") if g], _cmd)
+  _cg, _uid, _gid, _extra, _env_file, *_cmd = sys.argv[1:]
+  _cgroup_exec(_cg, int(_uid), int(_gid), [int(g) for g in _extra.split(",") if g], _env_file, _cmd)

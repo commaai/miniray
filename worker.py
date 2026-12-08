@@ -200,15 +200,16 @@ class Task:
 
       self.alloc_id = f"proc{self.proc_index:0>3}"
       self.task_gid = grp.getgrnam(self.alloc_id).gr_gid
+      self.cgroup_name = f"{CGROUP_NODE}/{self.alloc_id}"
       mem_limit_bytes = int((self.limits.memory or 1) * GB_TO_BYTES)
       self.tmp_dir = get_tmp_dir_for_task(self.alloc_id)
 
       self.numa_node = self.rm.get_numa_node(self.task_uuid)
       self.big_gpu_id, self.small_gpu_id = self.rm.get_gpu_ids(self.task_uuid)
-      self.cgroup_name = f"{CGROUP_NODE}/numa{self.numa_node}/{self.alloc_id}"
 
       t0 = time.perf_counter()
       cgroup_create(self.cgroup_name)
+      cgroup_set_numa_nodes(self.cgroup_name, [self.numa_node])
       cgroup_set_memory_limit(self.cgroup_name, mem_limit_bytes)
       create_tmp_dir(self.tmp_dir, TASK_UID, self.task_gid)
       self.init_timings["cgroup"] = time.perf_counter() - t0
@@ -262,11 +263,12 @@ class Task:
       if DEBUG: print("[worker]", " ".join(p_args))
 
       t0 = time.perf_counter()
-      cmd = cgroup_exec_args(self.cgroup_name, TASK_UID, self.task_gid, task_extra_groups, p_args)
+      env_file = self.tmp_dir / "env"
+      env_file.write_text(json.dumps(p_env))
+      cmd = cgroup_exec_args(self.cgroup_name, TASK_UID, self.task_gid, task_extra_groups, env_file, p_args)
       with self.stdout_file.open('wb') as stdout, self.stderr_file.open('wb') as stderr:
         self.proc = subprocess.Popen(
-          cmd, cwd=str(EMPTY_DIR), env=p_env,
-          start_new_session=True, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr)
+          cmd, cwd=str(EMPTY_DIR), start_new_session=True, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr)
       assert self.proc.stdin is not None
       stdin = cast(BinaryIO, self.proc.stdin)
       stdin.write(self.pickled_fn)
@@ -291,12 +293,18 @@ class Task:
       if self.proc.returncode is None and not self._timed_out and self._error is None:
         self.reap_timings['poll'] = time.perf_counter() - t0
         return False  # still running
+      if self.proc.returncode is None:
+        self.proc.kill()
       cgroup_kill(self.cgroup_name)
       self._kill_deadline = time.perf_counter() + SIGKILL_GRACE_SECONDS
       self.reap_timings['kill'] = time.perf_counter() - t0
 
     # Wait (non-blocking) for the cgroup to drain, up to the SIGKILL grace.
-    if cgroup_is_populated(self.cgroup_name) and not exiting and time.perf_counter() < self._kill_deadline:
+    if (
+      (self.proc.poll() is None or cgroup_is_populated(self.cgroup_name))
+      and not exiting and time.perf_counter() < self._kill_deadline
+    ):
+      cgroup_kill(self.cgroup_name)
       return False  # still waiting on sigkill
 
     t0 = time.perf_counter()
@@ -603,11 +611,6 @@ def main():
   cgroup_set_memory_limit(CGROUP_NODE, sum(rm.mem_totals.values()))
   cgroup_set_numa_nodes(CGROUP_NODE, rm.cpu_totals.keys())
   cgroup_clear_all_children(CGROUP_NODE)
-  for numa_node in rm.cpu_totals:
-    numa_cgroup = f"{CGROUP_NODE}/numa{numa_node}"
-    cgroup_create(numa_cgroup)
-    cgroup_set_numa_nodes(numa_cgroup, [numa_node])
-    cgroup_set_subcontrollers(numa_cgroup, ["cpu", "memory"])
 
   sigterm_handler = SigTermHandler(callback=sig_callback)
   backoff = ExponentialBackoff(SLEEP_TIME_MAX, DEBUG)
