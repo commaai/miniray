@@ -264,15 +264,11 @@ class Task:
       if DEBUG: print("[worker]", " ".join(p_args))
 
       t0 = time.perf_counter()
-      with self.stdout_file.open('wb') as stdout, self.stderr_file.open('wb') as stderr:
-        self.proc = self.spawner.popen(
-          self.cgroup_name, p_args, user=TASK_UID, group=self.task_gid, extra_groups=task_extra_groups,
-          cwd=str(EMPTY_DIR), env=p_env, stdout=stdout, stderr=stderr)
-      assert self.proc.stdin is not None
-      self.proc.stdin.write(self.pickled_fn)
-      self.proc.stdin.write(self.pickled_args)
-      self.proc.stdin.close()
-      self.proc.stdin = None
+      stdin_file = self.tmp_dir / "stdin"
+      stdin_file.write_bytes(self.pickled_fn + self.pickled_args)
+      self.proc = self.spawner.popen(
+        self.cgroup_name, p_args, user=TASK_UID, group=self.task_gid, extra_groups=task_extra_groups,
+        cwd=str(EMPTY_DIR), env=p_env, stdin=stdin_file, stdout=self.stdout_file, stderr=self.stderr_file)
       self.init_timings["popen"] = time.perf_counter() - t0
       return True
     except BaseException as e:
