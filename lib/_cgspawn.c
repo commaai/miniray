@@ -10,7 +10,7 @@
 #include <unistd.h>
 
 int cgspawn(int cgroup_fd, char **argv, char **envp, const char *cwd, unsigned uid, unsigned gid,
-            int ngroups, const unsigned *groups, int in, int out, int err) {
+            int ngroups, const unsigned *groups, int start_new_session, int in, int out, int err) {
   struct clone_args ca = {
     .flags = CLONE_INTO_CGROUP | CLONE_CLEAR_SIGHAND, .exit_signal = SIGCHLD, .cgroup = (uint64_t)cgroup_fd,
   };
@@ -21,10 +21,13 @@ int cgspawn(int cgroup_fd, char **argv, char **envp, const char *cwd, unsigned u
     signal(SIGPIPE, SIG_DFL);
     signal(SIGXFSZ, SIG_DFL);
     signal(SIGXCPU, SIG_DFL);
-    if (setsid() >= 0 && dup2(in, 0) >= 0 && dup2(out, 1) >= 0 && dup2(err, 2) >= 0 &&
-        syscall(SYS_close_range, 3U, ~0U, CLOSE_RANGE_CLOEXEC) >= 0 && chdir(cwd) >= 0 &&
-        syscall(SYS_setgroups, ngroups, groups) >= 0 && syscall(SYS_setresgid, gid, gid, gid) >= 0 &&
-        syscall(SYS_setresuid, uid, uid, uid) >= 0)
+    if ((!start_new_session || setsid() >= 0) &&
+        (in < 0 || dup2(in, 0) >= 0) && (out < 0 || dup2(out, 1) >= 0) && (err < 0 || dup2(err, 2) >= 0) &&
+        syscall(SYS_close_range, 3U, ~0U, CLOSE_RANGE_CLOEXEC) >= 0 &&
+        (!cwd || chdir(cwd) >= 0) &&
+        (ngroups < 0 || syscall(SYS_setgroups, ngroups, groups) >= 0) &&
+        (gid == ~0U || syscall(SYS_setresgid, gid, gid, gid) >= 0) &&
+        (uid == ~0U || syscall(SYS_setresuid, uid, uid, uid) >= 0))
       execve(argv[0], argv, envp);
     e = errno;
     while (write(p[1], &e, sizeof(e)) < 0 && errno == EINTR) {}

@@ -1,5 +1,4 @@
 import ctypes
-import grp
 import os
 import subprocess
 import tempfile
@@ -7,7 +6,6 @@ import time
 from functools import cache
 from itertools import count
 from pathlib import Path
-from typing import BinaryIO
 
 CGROUP_DELETE_RETRIES = 5
 
@@ -23,7 +21,7 @@ def cgroup_spawn_init():
     fn = ctypes.CDLL(str(so)).cgspawn
   strv = ctypes.POINTER(ctypes.c_char_p)
   fn.argtypes = [ctypes.c_int, strv, strv, ctypes.c_char_p, ctypes.c_uint, ctypes.c_uint,
-                 ctypes.c_int, ctypes.POINTER(ctypes.c_uint), ctypes.c_int, ctypes.c_int, ctypes.c_int]
+                 ctypes.c_int, ctypes.POINTER(ctypes.c_uint), ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
   fn.restype = ctypes.c_int
   return fn
 
@@ -117,32 +115,34 @@ def cgroup_clear_all_children(name: str) -> None:
           time.sleep(1)
 
 
-def cgroup_spawn(
-  name: str, args: list[str], *, user: int, group: int, extra_groups: list[str],
-  cwd: str, env: dict[str, str], stdin: BinaryIO, stdout: BinaryIO, stderr: BinaryIO,
-) -> int:
-  gids = [grp.getgrnam(g).gr_gid for g in extra_groups]
-  argv = (ctypes.c_char_p * (len(args) + 1))(*map(os.fsencode, args), None)
-  envp = (ctypes.c_char_p * (len(env) + 1))(*(os.fsencode(f"{k}={v}") for k, v in env.items()), None)
-  cgfd = os.open(_get_cgroup_path(name), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-  try:
-    pid = cgroup_spawn_init()(
-      cgfd, argv, envp, os.fsencode(cwd), user, group,
-      len(gids), (ctypes.c_uint * len(gids))(*gids), stdin.fileno(), stdout.fileno(), stderr.fileno(),
-    )
-  finally:
-    os.close(cgfd)
-  if pid < 0:
-    raise OSError(-pid, os.strerror(-pid), args[0])
-  return pid
+class CgroupPopen(subprocess.Popen):
+  def __init__(self, *args, cgroup: str, **kwargs):
+    self._cgroup = cgroup
+    super().__init__(*args, **kwargs)
 
-
-def wait_pid(pid: int, timeout: float = 0) -> int | None:
-  deadline = time.monotonic() + timeout
-  while True:
-    reaped, status = os.waitpid(pid, os.WNOHANG)
-    if reaped == pid:
-      return os.waitstatus_to_exitcode(status)
-    if time.monotonic() >= deadline:
-      return None
-    time.sleep(0.01)
+  def _execute_child(self, args, executable, preexec_fn, close_fds, pass_fds, cwd, env,
+                     startupinfo, creationflags, shell, p2cread, p2cwrite, c2pread, c2pwrite,
+                     errread, errwrite, restore_signals, gid, gids, uid, umask,
+                     start_new_session, process_group):
+    if (executable or preexec_fn or not close_fds or pass_fds or shell or not restore_signals
+        or umask != -1 or process_group != -1):
+      raise NotImplementedError("Unsupported CgroupPopen option")
+    args = [args] if isinstance(args, (str, bytes, os.PathLike)) else list(args)
+    env = os.environ if env is None else env
+    argv = (ctypes.c_char_p * (len(args) + 1))(*map(os.fsencode, args), None)
+    envp = (ctypes.c_char_p * (len(env) + 1))(*(os.fsencode(k) + b"=" + os.fsencode(v) for k, v in env.items()), None)
+    ngroups, gids_arr = (-1, None) if gids is None else (len(gids), (ctypes.c_uint * len(gids))(*gids))
+    cgfd = os.open(_get_cgroup_path(self._cgroup), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+      pid = cgroup_spawn_init()(
+        cgfd, argv, envp, os.fsencode(cwd) if cwd is not None else None,
+        0xFFFFFFFF if uid is None else uid, 0xFFFFFFFF if gid is None else gid,
+        ngroups, gids_arr, int(start_new_session), p2cread, c2pwrite, errwrite,
+      )
+    finally:
+      os.close(cgfd)
+    if pid < 0:
+      raise OSError(-pid, os.strerror(-pid), args[0])
+    self.pid = pid
+    self._child_created = True
+    self._close_pipe_fds(p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite)  # ty: ignore

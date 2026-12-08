@@ -17,7 +17,7 @@ import signal
 import socket
 import hashlib
 import traceback
-import tempfile
+import subprocess
 import grp
 import stat
 import shutil
@@ -31,8 +31,8 @@ from typing import BinaryIO, Optional, cast
 from tritonclient.http import InferenceServerClient
 
 from miniray.lib.cgroup import (
-  cgroup_create, cgroup_set_subcontrollers, cgroup_set_memory_limit, cgroup_set_numa_nodes,
-  cgroup_spawn, cgroup_spawn_init, wait_pid, cgroup_kill, cgroup_delete, cgroup_clear_all_children, cgroup_is_populated,
+  CgroupPopen, cgroup_spawn_init, cgroup_create, cgroup_set_subcontrollers, cgroup_set_memory_limit,
+  cgroup_set_numa_nodes, cgroup_kill, cgroup_delete, cgroup_clear_all_children, cgroup_is_populated,
 )
 from miniray.lib.sig_term_handler import SigTermHandler
 from miniray.lib.resource_manager import ResourceManager, ResourceLimitError, GPUHealthError
@@ -135,8 +135,7 @@ def cleanup_shm_by_gid(alloc_id, triton_client, gid):
     shutil.rmtree(tmp_dir)
 
 class Task:
-  pid: Optional[int]
-  returncode: Optional[int]
+  proc: Optional[subprocess.Popen]
   alloc_id: Optional[str]
   task_gid: int
   cgroup_name: str
@@ -162,8 +161,7 @@ class Task:
     self.venv_cache = venv_cache
     self.triton_client = triton_client
 
-    self.pid: Optional[int] = None
-    self.returncode: Optional[int] = None
+    self.proc: Optional[subprocess.Popen] = None
     self.alloc_id: Optional[str] = None
     self._reaped = False
     self._timed_out = False
@@ -265,14 +263,16 @@ class Task:
       if DEBUG: print("[worker]", " ".join(p_args))
 
       t0 = time.perf_counter()
-      with tempfile.TemporaryFile() as stdin, self.stdout_file.open('wb') as out, self.stderr_file.open('wb') as err:
-        stdin.write(self.pickled_fn)
-        stdin.write(self.pickled_args)
-        stdin.seek(0)
-        self.pid = cgroup_spawn(
-          self.cgroup_name, p_args,
-          user=TASK_UID, group=self.task_gid, extra_groups=task_extra_groups,
-          cwd=str(EMPTY_DIR), env=p_env, stdin=stdin, stdout=out, stderr=err)
+      with self.stdout_file.open('wb') as stdout, self.stderr_file.open('wb') as stderr:
+        self.proc = CgroupPopen(
+          p_args, cgroup=self.cgroup_name, user=TASK_UID, group=self.task_gid, extra_groups=task_extra_groups,
+          cwd=str(EMPTY_DIR), env=p_env, start_new_session=True, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr)
+      assert self.proc.stdin is not None
+      stdin = cast(BinaryIO, self.proc.stdin)
+      stdin.write(self.pickled_fn)
+      stdin.write(self.pickled_args)
+      stdin.close()
+      self.proc.stdin = None
       self.init_timings["popen"] = time.perf_counter() - t0
       return True
     except BaseException as e:
@@ -281,14 +281,14 @@ class Task:
       return False
 
   def _reap(self, exiting=False) -> bool:
-    assert self.pid is not None
+    assert self.proc
 
     self._timed_out = time.perf_counter() > self.start_time + self.limits.timeout_seconds
 
     if self._kill_deadline is None:
       t0 = time.perf_counter()
-      if self.returncode is None: self.returncode = wait_pid(self.pid)
-      if self.returncode is None and not self._timed_out and self._error is None:
+      self.proc.poll()
+      if self.proc.returncode is None and not self._timed_out and self._error is None:
         self.reap_timings['poll'] = time.perf_counter() - t0
         return False  # still running
       cgroup_kill(self.cgroup_name)
@@ -300,8 +300,9 @@ class Task:
       return False  # still waiting on sigkill
 
     t0 = time.perf_counter()
-    if self.returncode is None: self.returncode = wait_pid(self.pid, timeout=1)
-    if self.returncode is None:
+    try:
+      self.proc.wait(timeout=1)
+    except subprocess.TimeoutExpired:
       print('Task proc wait timed out, might be a zombie?')
     self.reap_timings['wait'] = time.perf_counter() - t0
 
@@ -324,14 +325,14 @@ class Task:
       return True
     if self._timed_out:
       self._error = ("TimeoutError", f"TimeoutError: task timed out after {self.limits.timeout_seconds} seconds")
-    elif self.returncode != 0 and exiting:
+    elif self.proc.returncode != 0 and exiting:
       self._error = ("WorkerShutdown", "task killed due to worker shutdown")
-    elif self.returncode != 0:
-      error_type = f"ChildProcessError<{self.returncode}>"
-      self._error = (error_type, f"{error_type}: task died with result code {self.returncode}")
-    elif self.returncode == 0 and len(self._task_result) > 0:
+    elif self.proc.returncode != 0:
+      error_type = f"ChildProcessError<{self.proc.returncode}>"
+      self._error = (error_type, f"{error_type}: task died with result code {self.proc.returncode}")
+    elif self.proc.returncode == 0 and len(self._task_result) > 0:
       self._error = None
-    elif self.returncode == 0:
+    elif self.proc.returncode == 0:
       self._error = ("NoResultError", "Task completed but produced no result")
 
     return True
@@ -355,14 +356,13 @@ class Task:
         raise RuntimeError(f"{self.cgroup_name}: a process survived SIGKILL+{SIGKILL_GRACE_SECONDS}s")
       print(f"[worker] {self.cgroup_name}: a process survived SIGKILL+{SIGKILL_GRACE_SECONDS}s")
     else:
-      if self.pid is not None and self.returncode is None: self.returncode = wait_pid(self.pid)
       cgroup_delete(self.cgroup_name, recursive=True)
     self.reap_timings['cgroup'] = time.perf_counter() - t0
     return True
 
   def finish(self, exiting=False):
     task_run_time = time.perf_counter() - self.start_time
-    if self.pid is not None:
+    if self.proc is not None:
       t0 = time.perf_counter()
       task_cpu_time = get_cgroup_cpu_usage(self.cgroup_name)
       task_memory_gb = get_cgroup_mem_usage(self.cgroup_name) * 1e-9
@@ -722,8 +722,8 @@ def main():
   finally:
     # send sigterm to all remaining processes
     for proc in procs.values():
-      if proc and proc.pid:
-        os.killpg(proc.pid, signal.SIGTERM)
+      if proc and proc.proc:
+        os.killpg(proc.proc.pid, signal.SIGTERM)
 
     # wait for tasks to finish
     while any(procs.values()):
