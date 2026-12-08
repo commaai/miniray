@@ -13,11 +13,13 @@ CGROUP_DELETE_RETRIES = 5
 
 
 @cache
-def _load_cgspawn():
+def cgroup_spawn_init():
   with tempfile.TemporaryDirectory() as d:
     so = Path(d) / "cgspawn.so"
-    subprocess.run(["cc", "-O2", "-shared", "-fPIC", str(Path(__file__).with_name("_cgspawn.c")), "-o", str(so)],
-                   check=True)
+    subprocess.run(
+      ["/usr/bin/cc", "-O2", "-shared", "-fPIC", str(Path(__file__).with_name("_cgspawn.c")), "-o", str(so)],
+      env={"PATH": "/usr/bin:/bin"}, check=True,
+    )
     fn = ctypes.CDLL(str(so)).cgspawn
   strv = ctypes.POINTER(ctypes.c_char_p)
   fn.argtypes = [ctypes.c_int, strv, strv, ctypes.c_char_p, ctypes.c_uint, ctypes.c_uint,
@@ -115,39 +117,16 @@ def cgroup_clear_all_children(name: str) -> None:
           time.sleep(1)
 
 
-class CgroupProcess:
-  def __init__(self, pid: int, args: list[str]):
-    self.pid = pid
-    self.args = args
-    self.returncode: int | None = None
-
-  def poll(self) -> int | None:
-    if self.returncode is None:
-      pid, status = os.waitpid(self.pid, os.WNOHANG)
-      if pid == self.pid:
-        self.returncode = os.waitstatus_to_exitcode(status)
-    return self.returncode
-
-  def wait(self, timeout: float) -> int:
-    deadline = time.monotonic() + timeout
-    while self.poll() is None:
-      if time.monotonic() >= deadline:
-        raise subprocess.TimeoutExpired(self.args, timeout)
-      time.sleep(0.01)
-    assert self.returncode is not None
-    return self.returncode
-
-
 def cgroup_spawn(
   name: str, args: list[str], *, user: int, group: int, extra_groups: list[str],
   cwd: str, env: dict[str, str], stdin: BinaryIO, stdout: BinaryIO, stderr: BinaryIO,
-) -> CgroupProcess:
+) -> int:
   gids = [grp.getgrnam(g).gr_gid for g in extra_groups]
   argv = (ctypes.c_char_p * (len(args) + 1))(*map(os.fsencode, args), None)
   envp = (ctypes.c_char_p * (len(env) + 1))(*(os.fsencode(f"{k}={v}") for k, v in env.items()), None)
   cgfd = os.open(_get_cgroup_path(name), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
   try:
-    pid = _load_cgspawn()(
+    pid = cgroup_spawn_init()(
       cgfd, argv, envp, os.fsencode(cwd), user, group,
       len(gids), (ctypes.c_uint * len(gids))(*gids), stdin.fileno(), stdout.fileno(), stderr.fileno(),
     )
@@ -155,4 +134,4 @@ def cgroup_spawn(
     os.close(cgfd)
   if pid < 0:
     raise OSError(-pid, os.strerror(-pid), args[0])
-  return CgroupProcess(pid, args)
+  return pid
