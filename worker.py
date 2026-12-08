@@ -31,8 +31,8 @@ from typing import BinaryIO, Optional, cast
 from tritonclient.http import InferenceServerClient
 
 from miniray.lib.cgroup import (
-  CgroupProcess, CgroupSpawner, cgroup_create, cgroup_set_subcontrollers, cgroup_set_memory_limit,
-  cgroup_set_numa_nodes, cgroup_kill, cgroup_delete, cgroup_clear_all_children, cgroup_is_populated,
+  cgroup_create, cgroup_set_subcontrollers, cgroup_set_memory_limit, cgroup_set_numa_nodes,
+  cgroup_exec_args, cgroup_kill, cgroup_delete, cgroup_clear_all_children, cgroup_is_populated,
 )
 from miniray.lib.sig_term_handler import SigTermHandler
 from miniray.lib.resource_manager import ResourceManager, ResourceLimitError, GPUHealthError
@@ -135,7 +135,7 @@ def cleanup_shm_by_gid(alloc_id, triton_client, gid):
     shutil.rmtree(tmp_dir)
 
 class Task:
-  proc: Optional[CgroupProcess]
+  proc: Optional[subprocess.Popen]
   alloc_id: Optional[str]
   task_gid: int
   cgroup_name: str
@@ -150,8 +150,7 @@ class Task:
 
   def __init__(self, task: TaskRecord, limits: Limits, proc_index: int,
                resource_manager: ResourceManager, r_master: StrictRedis, r_results: StrictRedis,
-               job_metadata: JobMetadata, job_error: tuple[str, str] | None, venv_cache: LRU[str, str], triton_client,
-               spawner: CgroupSpawner):
+               job_metadata: JobMetadata, job_error: tuple[str, str] | None, venv_cache: LRU[str, str], triton_client):
     self.task = task
     self.limits = limits
     self.proc_index = proc_index
@@ -161,9 +160,8 @@ class Task:
     self.job_metadata = job_metadata
     self.venv_cache = venv_cache
     self.triton_client = triton_client
-    self.spawner = spawner
 
-    self.proc: Optional[CgroupProcess] = None
+    self.proc: Optional[subprocess.Popen] = None
     self.alloc_id: Optional[str] = None
     self._reaped = False
     self._timed_out = False
@@ -264,11 +262,17 @@ class Task:
       if DEBUG: print("[worker]", " ".join(p_args))
 
       t0 = time.perf_counter()
-      stdin_file = self.tmp_dir / "stdin"
-      stdin_file.write_bytes(self.pickled_fn + self.pickled_args)
-      self.proc = self.spawner.popen(
-        self.cgroup_name, p_args, user=TASK_UID, group=self.task_gid, extra_groups=task_extra_groups,
-        cwd=str(EMPTY_DIR), env=p_env, stdin=stdin_file, stdout=self.stdout_file, stderr=self.stderr_file)
+      cmd = cgroup_exec_args(self.cgroup_name, TASK_UID, self.task_gid, task_extra_groups, p_args)
+      with self.stdout_file.open('wb') as stdout, self.stderr_file.open('wb') as stderr:
+        self.proc = subprocess.Popen(
+          cmd, cwd=str(EMPTY_DIR), env=p_env,
+          start_new_session=True, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr)
+      assert self.proc.stdin is not None
+      stdin = cast(BinaryIO, self.proc.stdin)
+      stdin.write(self.pickled_fn)
+      stdin.write(self.pickled_args)
+      stdin.close()
+      self.proc.stdin = None
       self.init_timings["popen"] = time.perf_counter() - t0
       return True
     except BaseException as e:
@@ -503,7 +507,7 @@ def update_job_metadatas(r_master: StrictRedis, jobs: list[str],
 def get_task(resource_manager: ResourceManager, r_master: StrictRedis,
   r_results: StrictRedis, r_claimed: StrictRedis, job: str,
   job_metadatas: LRU[str, JobMetadata], job_errors: LRU[str, tuple[str, str] | None],
-  venvs: LRU[str, str], proc_index: int, triton_client, spawner: CgroupSpawner) -> Optional[Task]:
+  venvs: LRU[str, str], proc_index: int, triton_client) -> Optional[Task]:
   limits = Limits(**job_metadatas[job].limits)
   temp_key = f"{job}-pending"
   try:
@@ -539,7 +543,7 @@ def get_task(resource_manager: ResourceManager, r_master: StrictRedis,
 
   return Task(
     record, limits, proc_index, resource_manager, r_master, r_results,
-    job_metadatas[job], job_errors.get(job), venvs, triton_client, spawner)
+    job_metadatas[job], job_errors.get(job), venvs, triton_client)
 
 
 def sig_callback(signal):
@@ -617,7 +621,6 @@ def main():
   if triton_client is not None:
     wait_for_triton_server(url=TRITON_SERVER_ADDRESS)
 
-  spawner = CgroupSpawner()
   try:
     while not sigterm_handler.raised:
       r_master.set(ACTIVE_KEY, 1, ex=SLEEP_TIME_MAX+1)
@@ -690,7 +693,7 @@ def main():
             job = random.choice(ready_jobs)
             t0 = time.perf_counter()
             task = get_task(
-              rm, r_master, r_results, r_claimed, job, job_metadatas, job_errors, venvs, i, triton_client, spawner)
+              rm, r_master, r_results, r_claimed, job, job_metadatas, job_errors, venvs, i, triton_client)
             timings['get_task'] += time.perf_counter() - t0
         if task is None:
           ready_groups = {g: [j for j in js if j in venvs] for g, js in groups.items()}
@@ -699,8 +702,7 @@ def main():
           if group is not None:
             job = random.choice(ready_groups[group])
             t0 = time.perf_counter()
-            task = get_task(
-              rm, r_master, r_results, r_claimed, job, job_metadatas, job_errors, venvs, i, triton_client, spawner)
+            task = get_task(rm, r_master, r_results, r_claimed, job, job_metadatas, job_errors, venvs, i, triton_client)
             timings['get_task'] += time.perf_counter() - t0
         if task is None:
           continue
@@ -733,8 +735,6 @@ def main():
         if proc and proc.check_done(exiting=True, error=fatal_error):
           procs[i] = None
       time.sleep(1)
-
-    spawner.close()
 
   print(f"[worker] exited due to signal: {sigterm_handler.raised}")
 

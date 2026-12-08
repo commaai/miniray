@@ -2,16 +2,12 @@ import ctypes
 import grp
 import os
 import signal
-import socket
-import subprocess
 import sys
 import time
 from itertools import count
-from multiprocessing.connection import Connection
 from pathlib import Path
 
 CGROUP_DELETE_RETRIES = 5
-CLONE_PARENT = 0x00008000
 CLONE_INTO_CGROUP = 0x200000000
 SYS_CLONE3 = 435
 
@@ -117,100 +113,39 @@ def cgroup_clear_all_children(name: str) -> None:
           time.sleep(1)
 
 
-class CgroupProcess:
-  def __init__(self, pid: int):
-    self.pid = pid
-    self.returncode: int | None = None
-
-  def poll(self) -> int | None:
-    if self.returncode is None:
-      wpid, status = os.waitpid(self.pid, os.WNOHANG)
-      if wpid == self.pid:
-        self.returncode = os.waitstatus_to_exitcode(status)
-    return self.returncode
-
-  def wait(self, timeout: float = 1.0) -> int:
-    deadline = time.perf_counter() + timeout
-    while self.poll() is None:
-      if time.perf_counter() >= deadline:
-        raise subprocess.TimeoutExpired(cmd=str(self.pid), timeout=timeout)
-      time.sleep(0.01)
-    assert self.returncode is not None
-    return self.returncode
+def cgroup_exec_args(name: str, uid: int, gid: int, extra_groups: list[str], cmd: list[str]) -> list[str]:
+  extra_gids = ",".join(str(grp.getgrnam(g).gr_gid) for g in extra_groups)
+  return [sys.executable, "-IS", str(Path(__file__).resolve()), str(_get_cgroup_path(name)),
+          str(uid), str(gid), extra_gids, *cmd]
 
 
-class CgroupSpawner:
-  def __init__(self):
-    p_sock, c_sock = socket.socketpair()
-    self._proc = subprocess.Popen(
-      [sys.executable, str(Path(__file__).resolve()), str(c_sock.fileno())],
-      stdin=subprocess.DEVNULL, pass_fds=(c_sock.fileno(),), start_new_session=True,
-    )
-    c_sock.close()
-    self._conn = Connection(p_sock.detach())
-
-  def popen(
-    self, cgroup: str, args: list[str], *, user: int, group: int, extra_groups: list[str],
-    cwd: str, env: dict[str, str], stdin: Path, stdout: Path, stderr: Path,
-  ) -> CgroupProcess:
-    self._conn.send((
-      str(_get_cgroup_path(cgroup)), args, cwd, env, user, group,
-      [grp.getgrnam(g).gr_gid for g in extra_groups], str(stdin), str(stdout), str(stderr),
-    ))
-    pid, err = self._conn.recv()
-    if err:
-      if pid: os.waitpid(pid, 0)
-      raise OSError(err)
-    return CgroupProcess(pid)
-
-  def close(self) -> None:
-    self._conn.close()
-    self._proc.wait(timeout=5)
-
-
-def _spawner_loop(fd: int) -> None:
-  os.set_inheritable(fd, False)
-  conn = Connection(fd)
+def _cgroup_exec(cg: str, uid: int, gid: int, extra_gids: list[int], cmd: list[str]) -> None:
+  cgfd = os.open(cg, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
   libc = ctypes.CDLL(None, use_errno=True)
   libc.syscall.restype = ctypes.c_long
-  while True:
-    try:
-      cg, args, cwd, env, uid, gid, extra_gids, stdin_p, stdout_p, stderr_p = conn.recv()
-    except EOFError:
-      break
-    cgfd = os.open(cg, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    err_r, err_w = os.pipe()
-    cargs = _CloneArgs(flags=CLONE_PARENT | CLONE_INTO_CGROUP, cgroup=cgfd)
-    pid = libc.syscall(ctypes.c_long(SYS_CLONE3), ctypes.byref(cargs), ctypes.c_size_t(ctypes.sizeof(cargs)))
-    if pid == 0:
-      try:
-        os.close(err_r)
-        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-        signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-        for target, path, flags in (
-          (0, stdin_p, os.O_RDONLY),
-          (1, stdout_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC),
-          (2, stderr_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC),
-        ):
-          f = os.open(path, flags, 0o644)
-          os.dup2(f, target)
-          if f != target: os.close(f)
-        os.setsid()
-        os.chdir(cwd)
-        os.setgroups(extra_gids)
-        os.setgid(gid)
-        os.setuid(uid)
-        os.execve(args[0], args, env)
-      except BaseException as e:
-        os.write(err_w, f"{type(e).__name__}: {e}".encode()[:4096])
-      finally:
-        os._exit(127)
-    os.close(cgfd)
-    os.close(err_w)
-    err = f"clone3: {os.strerror(ctypes.get_errno())}" if pid < 0 else os.read(err_r, 4096).decode(errors="replace")
-    os.close(err_r)
-    conn.send((max(pid, 0), err))
+  cargs = _CloneArgs(flags=CLONE_INTO_CGROUP, exit_signal=signal.SIGCHLD, cgroup=cgfd)
+  pid = libc.syscall(ctypes.c_long(SYS_CLONE3), ctypes.byref(cargs), ctypes.c_size_t(ctypes.sizeof(cargs)))
+  if pid < 0:
+    raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+  if pid == 0:
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+    os.setgroups(extra_gids)
+    os.setgid(gid)
+    os.setuid(uid)
+    os.execv(cmd[0], cmd)
+  os.close(cgfd)
+  os.close(0)
+  signal.signal(signal.SIGTERM, signal.SIG_IGN)
+  _, st = os.waitpid(pid, 0)
+  if os.WIFSIGNALED(st):
+    sig = os.WTERMSIG(st)
+    if sig not in (signal.SIGKILL, signal.SIGSTOP):
+      signal.signal(sig, signal.SIG_DFL)
+    os.kill(os.getpid(), sig)
+  os._exit(os.WEXITSTATUS(st))
 
 
 if __name__ == "__main__":
-  _spawner_loop(int(sys.argv[1]))
+  _cg, _uid, _gid, _extra, *_cmd = sys.argv[1:]
+  _cgroup_exec(_cg, int(_uid), int(_gid), [int(g) for g in _extra.split(",") if g], _cmd)
