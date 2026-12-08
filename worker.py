@@ -35,7 +35,7 @@ from miniray.lib.cgroup import (
   cgroup_add_pid, cgroup_kill, cgroup_delete, cgroup_clear_all_children, cgroup_is_populated,
 )
 from miniray.lib.sig_term_handler import SigTermHandler
-from miniray.lib.resource_manager import ResourceManager, ResourceLimitError
+from miniray.lib.resource_manager import ResourceManager, ResourceLimitError, GPUHealthError
 from miniray.lib.worker_helpers import ExponentialBackoff
 from miniray.lib.triton_helpers import TRITON_SERVER_ADDRESS, check_triton_server_health, wait_for_triton_server
 from miniray.lib.system_helpers import (
@@ -43,7 +43,8 @@ from miniray.lib.system_helpers import (
 )
 from miniray.lib.statsd_helpers import statsd
 from miniray.lib.helpers import (
-  Limits, desc, GB_TO_BYTES, MAX_WORKER_LOOP_SECONDS, TASK_TIMEOUT_GRACE_SECONDS, JOB_CACHE_SIZE,
+  Limits, error_desc, GB_TO_BYTES, MAX_WORKER_LOOP_SECONDS, TASK_TIMEOUT_GRACE_SECONDS, JOB_CACHE_SIZE,
+  get_exception_details,
 )
 from miniray.lib.uv import sync_venv_cache, cleanup_venvs, populate_venv_cache_from_disk, pycache_dir_for_venv
 from miniray.executor import (
@@ -57,6 +58,9 @@ DEBUG = os.getenv("DEBUG_WORKER", None)
 REDIS_HOST = os.getenv('REDIS_HOST', 'redis.comma.internal')
 PIPELINE_QUEUE = os.getenv('PIPELINE_QUEUE', 'local'+"-"+HOST_NAME)   # override this in systemd
 SLEEP_TIME_MAX = int(os.getenv('SLEEP_TIME_MAX', '2'))
+MIN_PRIORITY = 1
+# Extreme priorities cause inefficient context switching between jobs.
+MAX_PRIORITY = 20
 SIGKILL_GRACE_SECONDS = 60
 
 EMPTY_DIR = Path("/tmp/empty")  # Run worker_task.py from an empty directory so relative path lookups don't hit code.nfs
@@ -285,7 +289,7 @@ class Task:
     if self._kill_deadline is None:
       t0 = time.perf_counter()
       self.proc.poll()
-      if self.proc.returncode is None and not self._timed_out:
+      if self.proc.returncode is None and not self._timed_out and self._error is None:
         self.reap_timings['poll'] = time.perf_counter() - t0
         return False  # still running
       cgroup_kill(self.cgroup_name)
@@ -318,6 +322,8 @@ class Task:
     self.reap_timings['result'] = time.perf_counter() - t0
 
     # Determine result/error state
+    if self._error is not None:
+      return True
     if self._timed_out:
       self._error = ("TimeoutError", f"TimeoutError: task timed out after {self.limits.timeout_seconds} seconds")
     elif self.proc.returncode != 0 and exiting:
@@ -332,9 +338,11 @@ class Task:
 
     return True
 
-  def check_done(self, exiting=False) -> bool:
+  def check_done(self, exiting=False, error: Exception | None = None) -> bool:
     self.reap_timings = {}
     if not self._reaped:
+      if error is not None:
+        self._error = get_exception_details(error)
       if self._reap(exiting):
         self._reaped = True
         self.finish(exiting)
@@ -383,9 +391,9 @@ class Task:
         result_header = MinirayResultHeader(self.job, True, HOST_NAME, "", "", self.task_uuid)
         self.r_results.lpush(f'fq-{self.job}', json.dumps(result_header).encode() + b'\x00' + payload)
       else:
-        error_type, error_desc = json.loads(payload)
+        error_type, error_msg = json.loads(payload)
         statsd.event('pipeline.worker.task_error', tags={'task_id': self.job, 'type': error_type})
-        result_header = MinirayResultHeader(self.job, False, HOST_NAME, error_type, error_desc, self.task_uuid)
+        result_header = MinirayResultHeader(self.job, False, HOST_NAME, error_type, error_msg, self.task_uuid)
         self.r_results.lpush(f'fq-{self.job}', json.dumps(result_header))
 
       self.r_results.expire(f'fq-{self.job}', 86400)  # extend availability for 24 hours
@@ -409,7 +417,7 @@ class Task:
           cleanup_shm_by_gid(self.alloc_id, self.triton_client, self.task_gid)
           break
         except Exception as e:
-          print(f"[worker] {self.cgroup_name} /dev/shm cleanup failed: {desc(e)}")
+          print(f"[worker] {self.cgroup_name} /dev/shm cleanup failed: {error_desc(e)}")
           if exiting:
             break
           time.sleep(1)
@@ -490,11 +498,12 @@ def update_job_metadatas(r_master: StrictRedis, jobs: list[str],
         raw_metadata = cast(bytes, r_master.get(get_metadata_key(job)))
         if raw_metadata is None:
           raise ValueError("No metadata found in redis")
-        job_metadatas[job] = migrate_job_metadata(json.loads(raw_metadata))
+        metadata = migrate_job_metadata(json.loads(raw_metadata))
+        job_metadatas[job] = metadata._replace(priority=max(MIN_PRIORITY, min(metadata.priority, MAX_PRIORITY)))
         job_errors[job] = None
       except Exception as e:
         job_metadatas[job] = JobMetadata(False, 1, "", "", Limits().asdict(), {}, "")
-        job_errors[job] = ("JobMetadataError", f"{job}: {desc(e)}")
+        job_errors[job] = ("JobMetadataError", f"{job}: {error_desc(e)}")
 
 def get_task(resource_manager: ResourceManager, r_master: StrictRedis,
   r_results: StrictRedis, r_claimed: StrictRedis, job: str,
@@ -503,9 +512,9 @@ def get_task(resource_manager: ResourceManager, r_master: StrictRedis,
   limits = Limits(**job_metadatas[job].limits)
   temp_key = f"{job}-pending"
   try:
-    resource_manager.consume(limits, job, task_uuid=temp_key)
+    resource_manager.consume(limits, job_metadatas[job].job_group or job, task_uuid=temp_key)
   except ResourceLimitError as e:
-    print(f"[worker] {MINIRAY_TARGET_NAME} resource limit: {desc(e)}")
+    print(f"[worker] {MINIRAY_TARGET_NAME} resource limit: {error_desc(e)}")
     return None
 
   raw_task_uuid = cast(Optional[bytes], r_master.rpop(job))
@@ -553,7 +562,7 @@ def ensure_venvs(jobs: list[str], job_metadatas: LRU[str, JobMetadata], job_erro
       try:
         venv_cache[job] = pending.pop(job).result()
       except Exception as e:
-        job_errors[job] = ("VenvSyncError", f"Failed to sync venv for job {job}: {desc(e)}")
+        job_errors[job] = ("VenvSyncError", f"Failed to sync venv for job {job}: {error_desc(e)}")
         venv_cache[job] = ""
         print(f"[worker] venv sync failed for job {job}: {e}")
   for job in jobs:
@@ -570,7 +579,7 @@ def main():
 
   # NOTE: This won't attempt to connect to triton until a request is made
   triton_client = InferenceServerClient(TRITON_SERVER_ADDRESS, verbose=False) if TRITON_SERVER_ENABLED else None
-  rm = ResourceManager(triton_client=triton_client)
+  rm = ResourceManager(triton_enabled=bool(TRITON_SERVER_ENABLED))
 
   venvs: LRU[str, str] = LRU(JOB_CACHE_SIZE)
   populate_venv_cache_from_disk(venvs, TASK_UID)
@@ -703,8 +712,13 @@ def main():
           task.finish()
         timings['start_task'] += time.perf_counter() - t0
         last_init_timings = task.init_timings
+  except GPUHealthError:
+    traceback.print_exc()
+    sys.exit(1)
   except Exception as e:
     fatal_error = e
+    traceback.print_exc()
+    sys.exit(99)  # Slurm is configured to requeue jobs that exit with 99.
   finally:
     # send sigterm to all remaining processes
     for proc in procs.values():
@@ -714,14 +728,11 @@ def main():
     # wait for tasks to finish
     while any(procs.values()):
       for i, proc in procs.items():
-        if proc and proc.check_done(exiting=True):
+        if proc and proc.check_done(exiting=True, error=fatal_error):
           procs[i] = None
       time.sleep(1)
 
-    if fatal_error is not None:
-      raise fatal_error
-    else:
-      print(f"[worker] exited due to signal: {sigterm_handler.raised}")
+  print(f"[worker] exited due to signal: {sigterm_handler.raised}")
 
 
 if __name__ == '__main__':
