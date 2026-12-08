@@ -135,3 +135,14 @@ def cgroup_spawn(
   if pid < 0:
     raise OSError(-pid, os.strerror(-pid), args[0])
   return pid
+
+
+def wait_pid(pid: int, timeout: float = 0) -> int | None:
+  deadline = time.monotonic() + timeout
+  while True:
+    reaped, status = os.waitpid(pid, os.WNOHANG)
+    if reaped == pid:
+      return os.waitstatus_to_exitcode(status)
+    if time.monotonic() >= deadline:
+      return None
+    time.sleep(0.01)

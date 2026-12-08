@@ -17,7 +17,6 @@ import signal
 import socket
 import hashlib
 import traceback
-import select
 import tempfile
 import grp
 import stat
@@ -33,7 +32,7 @@ from tritonclient.http import InferenceServerClient
 
 from miniray.lib.cgroup import (
   cgroup_create, cgroup_set_subcontrollers, cgroup_set_memory_limit, cgroup_set_numa_nodes,
-  cgroup_spawn, cgroup_spawn_init, cgroup_kill, cgroup_delete, cgroup_clear_all_children, cgroup_is_populated,
+  cgroup_spawn, cgroup_spawn_init, wait_pid, cgroup_kill, cgroup_delete, cgroup_clear_all_children, cgroup_is_populated,
 )
 from miniray.lib.sig_term_handler import SigTermHandler
 from miniray.lib.resource_manager import ResourceManager, ResourceLimitError, GPUHealthError
@@ -266,40 +265,20 @@ class Task:
       if DEBUG: print("[worker]", " ".join(p_args))
 
       t0 = time.perf_counter()
-      with (
-        tempfile.TemporaryFile() as stdin,
-        self.stdout_file.open('wb') as stdout,
-        self.stderr_file.open('wb') as stderr,
-      ):
+      with tempfile.TemporaryFile() as stdin, self.stdout_file.open('wb') as out, self.stderr_file.open('wb') as err:
         stdin.write(self.pickled_fn)
         stdin.write(self.pickled_args)
         stdin.seek(0)
         self.pid = cgroup_spawn(
           self.cgroup_name, p_args,
           user=TASK_UID, group=self.task_gid, extra_groups=task_extra_groups,
-          cwd=str(EMPTY_DIR), env=p_env, stdin=stdin, stdout=stdout, stderr=stderr)
+          cwd=str(EMPTY_DIR), env=p_env, stdin=stdin, stdout=out, stderr=err)
       self.init_timings["popen"] = time.perf_counter() - t0
       return True
     except BaseException as e:
       traceback.print_exc()
       self._error = (type(e).__name__, traceback.format_exc())
       return False
-
-  def _poll(self, timeout: float = 0) -> Optional[int]:
-    assert self.pid is not None
-    if self.returncode is None:
-      if timeout > 0:
-        pidfd = os.pidfd_open(self.pid)
-        try:
-          p = select.poll()
-          p.register(pidfd, select.POLLIN)
-          p.poll(timeout * 1000)
-        finally:
-          os.close(pidfd)
-      pid, status = os.waitpid(self.pid, os.WNOHANG)
-      if pid == self.pid:
-        self.returncode = os.waitstatus_to_exitcode(status)
-    return self.returncode
 
   def _reap(self, exiting=False) -> bool:
     assert self.pid is not None
@@ -308,7 +287,7 @@ class Task:
 
     if self._kill_deadline is None:
       t0 = time.perf_counter()
-      self._poll()
+      if self.returncode is None: self.returncode = wait_pid(self.pid)
       if self.returncode is None and not self._timed_out and self._error is None:
         self.reap_timings['poll'] = time.perf_counter() - t0
         return False  # still running
@@ -321,7 +300,8 @@ class Task:
       return False  # still waiting on sigkill
 
     t0 = time.perf_counter()
-    if self._poll(timeout=1) is None:
+    if self.returncode is None: self.returncode = wait_pid(self.pid, timeout=1)
+    if self.returncode is None:
       print('Task proc wait timed out, might be a zombie?')
     self.reap_timings['wait'] = time.perf_counter() - t0
 
@@ -375,6 +355,7 @@ class Task:
         raise RuntimeError(f"{self.cgroup_name}: a process survived SIGKILL+{SIGKILL_GRACE_SECONDS}s")
       print(f"[worker] {self.cgroup_name}: a process survived SIGKILL+{SIGKILL_GRACE_SECONDS}s")
     else:
+      if self.pid is not None and self.returncode is None: self.returncode = wait_pid(self.pid)
       cgroup_delete(self.cgroup_name, recursive=True)
     self.reap_timings['cgroup'] = time.perf_counter() - t0
     return True
@@ -741,11 +722,8 @@ def main():
   finally:
     # send sigterm to all remaining processes
     for proc in procs.values():
-      if proc and proc.pid and proc.returncode is None:
-        try:
-          os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-          pass
+      if proc and proc.pid:
+        os.killpg(proc.pid, signal.SIGTERM)
 
     # wait for tasks to finish
     while any(procs.values()):
