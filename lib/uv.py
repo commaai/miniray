@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import shutil
 from typing import Union
 from pathlib import Path
@@ -22,6 +23,16 @@ def base_venv_path(user_id: int):
 
 def pycache_dir_for_venv(venv_name: str, user_id: int) -> Path:
   return Path(f"/var/cache/miniray/pycache_{user_id}") / venv_name
+
+def venv_name_for_codedir(codedir: str) -> str:
+  norm = str(Path(codedir))
+  h = hashlib.sha256(norm.encode())
+  for name in ("uv.lock", "pyproject.toml"):
+    try:
+      h.update((Path(norm) / name).read_bytes())
+    except OSError:
+      pass
+  return f"{Path(norm).name or 'venv'}_{h.hexdigest()[:16]}"
 
 def sync_venv_cache(codedir: Union[str, Path], user_id: int, venv_name: str):
   venv_dir = base_venv_path(user_id) / venv_name
