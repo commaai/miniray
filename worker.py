@@ -18,6 +18,7 @@ import socket
 import hashlib
 import traceback
 import subprocess
+import tempfile
 import grp
 import stat
 import shutil
@@ -263,16 +264,13 @@ class Task:
       if DEBUG: print("[worker]", " ".join(p_args))
 
       t0 = time.perf_counter()
-      with self.stdout_file.open('wb') as stdout, self.stderr_file.open('wb') as stderr:
+      with tempfile.TemporaryFile() as stdin, self.stdout_file.open('wb') as out, self.stderr_file.open('wb') as err:
+        stdin.write(self.pickled_fn)
+        stdin.write(self.pickled_args)
+        stdin.seek(0)
         self.proc = CgroupPopen(
           p_args, cgroup=self.cgroup_name, user=TASK_UID, group=self.task_gid, extra_groups=task_extra_groups,
-          cwd=str(EMPTY_DIR), env=p_env, start_new_session=True, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr)
-      assert self.proc.stdin is not None
-      stdin = cast(BinaryIO, self.proc.stdin)
-      stdin.write(self.pickled_fn)
-      stdin.write(self.pickled_args)
-      stdin.close()
-      self.proc.stdin = None
+          cwd=str(EMPTY_DIR), env=p_env, start_new_session=True, stdin=stdin, stdout=out, stderr=err)
       self.init_timings["popen"] = time.perf_counter() - t0
       return True
     except BaseException as e:
