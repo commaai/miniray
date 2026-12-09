@@ -18,6 +18,7 @@ import socket
 import hashlib
 import traceback
 import subprocess
+import tempfile
 import grp
 import stat
 import shutil
@@ -31,8 +32,8 @@ from typing import BinaryIO, Optional, cast
 from tritonclient.http import InferenceServerClient
 
 from miniray.lib.cgroup import (
-  cgroup_create, cgroup_set_subcontrollers, cgroup_set_memory_limit, cgroup_set_numa_nodes,
-  cgroup_add_pid, cgroup_kill, cgroup_delete, cgroup_clear_all_children, cgroup_is_populated,
+  CgroupPopen, cgroup_spawn_init, cgroup_create, cgroup_set_subcontrollers, cgroup_set_memory_limit,
+  cgroup_set_numa_nodes, cgroup_kill, cgroup_delete, cgroup_clear_all_children, cgroup_is_populated,
 )
 from miniray.lib.sig_term_handler import SigTermHandler
 from miniray.lib.resource_manager import ResourceManager, ResourceLimitError, GPUHealthError
@@ -263,17 +264,13 @@ class Task:
       if DEBUG: print("[worker]", " ".join(p_args))
 
       t0 = time.perf_counter()
-      with self.stdout_file.open('wb') as stdout, self.stderr_file.open('wb') as stderr:
-        self.proc = subprocess.Popen(
-          p_args, user=TASK_UID, group=self.task_gid, extra_groups=task_extra_groups, cwd=str(EMPTY_DIR), env=p_env,
-          start_new_session=True, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr)
-      cgroup_add_pid(self.cgroup_name, self.proc.pid)
-      assert self.proc.stdin is not None
-      stdin = cast(BinaryIO, self.proc.stdin)
-      stdin.write(self.pickled_fn)
-      stdin.write(self.pickled_args)
-      stdin.close()
-      self.proc.stdin = None
+      with tempfile.TemporaryFile() as stdin, self.stdout_file.open('wb') as out, self.stderr_file.open('wb') as err:
+        stdin.write(self.pickled_fn)
+        stdin.write(self.pickled_args)
+        stdin.seek(0)
+        self.proc = CgroupPopen(
+          p_args, cgroup=self.cgroup_name, user=TASK_UID, group=self.task_gid, extra_groups=task_extra_groups,
+          cwd=str(EMPTY_DIR), env=p_env, start_new_session=True, stdin=stdin, stdout=out, stderr=err)
       self.init_timings["popen"] = time.perf_counter() - t0
       return True
     except BaseException as e:
@@ -599,6 +596,7 @@ def main():
   print(f"[worker] TRITON_SERVER_ENABLED: {TRITON_SERVER_ENABLED}")
 
   fatal_error = None
+  cgroup_spawn_init()
   cgroup_create(CGROUP_NODE)
   cgroup_set_subcontrollers(CGROUP_NODE, CGROUP_CONTROLLERS)
   cgroup_set_memory_limit(CGROUP_NODE, sum(rm.mem_totals.values()))
