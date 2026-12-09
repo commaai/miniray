@@ -115,6 +115,8 @@ def cgroup_clear_all_children(name: str) -> None:
           time.sleep(1)
 
 
+# This is done so we dont have to move procs into cgroups triggering global locks.
+# THis can avoided on newer kernel versions without spawn_into
 class CgroupPopen(subprocess.Popen):
   def __init__(self, *args, cgroup: str, **kwargs):
     self._cgroup = cgroup
