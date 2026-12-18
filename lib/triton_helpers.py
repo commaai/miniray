@@ -10,7 +10,9 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, Optional, TypedDict
 from redis import StrictRedis
-from tenacity import retry, stop_after_attempt, stop_after_delay, wait_fixed, wait_random
+from tenacity import (
+  retry, retry_if_not_exception_type, stop_after_attempt, stop_after_delay, wait_fixed, wait_random,
+)
 from tritonclient.http import InferenceServerClient
 from tritonclient.grpc import InferenceServerClient as GrpcInferenceServerClient
 from tritonclient.utils import InferenceServerException
@@ -24,10 +26,37 @@ TRITON_MODEL_STALE_AFTER_SECONDS_PARAMETER = 'stale_after_seconds'
 IOConfig = TypedDict('IOConfig', {'name': str, 'data_type': str, 'dims': list[int]})
 ModelConfig = TypedDict('ModelConfig', {'input': list[IOConfig], 'output': list[IOConfig]})
 
+class TritonCUDAError(RuntimeError):
+  pass
+
+FATAL_CUDA_ERRORS = (
+  "an illegal memory access was encountered",
+  "an illegal instruction was encountered",
+  "device-side assert triggered",
+  "hardware stack error",
+  "misaligned address",
+  "operation not supported on global/shared address space",
+  "invalid program counter",
+  "unspecified launch failure",
+  "the launch timed out and was terminated",
+  "uncorrectable ecc error",
+  "uncorrectable nvlink error",
+  "no cuda-capable device is detected",
+)
+
 def _check_triton_server_health(url: str, timeout: int = 3, scheme: str = "http") -> None:
   if "://" not in url:
     url = f"{scheme}://{url}"
-  urllib.request.urlopen(f"{url}/v2/health/live", timeout=timeout)
+  with urllib.request.urlopen(f"{url}/v2/health/live", timeout=timeout):
+    pass
+  req = urllib.request.Request(f"{url}/v2/repository/index", data=b"", method="POST")
+  with urllib.request.urlopen(req, timeout=timeout) as resp:
+    repo_index = json.loads(resp.read())
+  for entry in repo_index:
+    if entry.get("state") == "UNAVAILABLE":
+      reason = entry.get("reason", "")
+      if any(err in reason.lower() for err in FATAL_CUDA_ERRORS):
+        raise TritonCUDAError(f"Triton model {entry.get('name')} unavailable due to fatal CUDA error: {reason}")
 
 def _is_model_loading(client: InferenceServerClient, model_name: str):
   repo_index = client.get_model_repository_index()
@@ -39,11 +68,13 @@ def _is_model_loading(client: InferenceServerClient, model_name: str):
 check_triton_server_health = retry(
   stop=stop_after_delay(15),
   wait=wait_fixed(1),
+  retry=retry_if_not_exception_type(TritonCUDAError),
   reraise=True,
 )(_check_triton_server_health)
 wait_for_triton_server = retry(
   stop=stop_after_delay(60),
   wait=wait_fixed(2),
+  retry=retry_if_not_exception_type(TritonCUDAError),
   reraise=True,
 )(_check_triton_server_health)
 
@@ -137,6 +168,7 @@ def get_triton_container_id() -> str:
   return container_ids.split('\n')[0]
 
 def cleanup_triton() -> None:
+  check_triton_server_health(TRITON_SERVER_ADDRESS)
   # Triton's HTTP client must stay in the thread that created it.
   with InferenceServerClient(TRITON_SERVER_ADDRESS, verbose=False) as client:
     kill_triton_processes_by_name("VLLM::EngineCore")
