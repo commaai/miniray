@@ -49,7 +49,8 @@ from miniray.lib.helpers import (
 )
 from miniray.lib.uv import sync_venv_cache, cleanup_venvs, populate_venv_cache_from_disk, pycache_dir_for_venv
 from miniray.executor import (
-  MinirayResultHeader, JobMetadata, TaskRecord, TaskState, get_metadata_key, get_tasks_key, migrate_job_metadata,
+  MinirayResultHeader, JobMetadata, QueueRedis, TaskRecord, TaskState,
+  get_metadata_key, get_tasks_key, migrate_job_metadata,
 )
 
 
@@ -150,7 +151,7 @@ class Task:
   pickled_args: bytes
 
   def __init__(self, task: TaskRecord, limits: Limits, proc_index: int,
-               resource_manager: ResourceManager, r_master: StrictRedis, r_results: StrictRedis,
+               resource_manager: ResourceManager, r_master: StrictRedis, r_results: QueueRedis,
                job_metadata: JobMetadata, job_error: tuple[str, str] | None, venv_cache: LRU[str, str], triton_client):
     self.task = task
     self.limits = limits
@@ -393,8 +394,6 @@ class Task:
         result_header = MinirayResultHeader(self.job, False, HOST_NAME, error_type, error_msg, self.task_uuid)
         self.r_results.lpush(f'fq-{self.job}', json.dumps(result_header))
 
-      self.r_results.expire(f'fq-{self.job}', 86400)  # extend availability for 24 hours
-
     # Transition task key to done — executor deletes it after reading the result
     tasks_key = get_tasks_key(self.job)
     done_record = TaskRecord(
@@ -503,7 +502,7 @@ def update_job_metadatas(r_master: StrictRedis, jobs: list[str],
         job_errors[job] = ("JobMetadataError", f"{job}: {error_desc(e)}")
 
 def get_task(resource_manager: ResourceManager, r_master: StrictRedis,
-  r_results: StrictRedis, r_claimed: StrictRedis, job: str,
+  r_results: QueueRedis, r_claimed: StrictRedis, job: str,
   job_metadatas: LRU[str, JobMetadata], job_errors: LRU[str, tuple[str, str] | None],
   venvs: LRU[str, str], proc_index: int, triton_client) -> Optional[Task]:
   limits = Limits(**job_metadatas[job].limits)
@@ -607,7 +606,7 @@ def main():
   backoff = ExponentialBackoff(SLEEP_TIME_MAX, DEBUG)
 
   r_master = StrictRedis(host=REDIS_HOST, port=6379, db=1)
-  r_results = StrictRedis(host=REDIS_HOST, port=6379, db=5)
+  r_results = QueueRedis(host=REDIS_HOST, db=5, queue_timeout=24 * 60 * 60)
   r_claimed = StrictRedis(host=REDIS_HOST, port=6379, db=2)
 
   procs: dict[int, Optional[Task]] = dict.fromkeys(range(sum(rm.cpu_totals.values())))
