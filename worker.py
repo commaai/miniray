@@ -23,6 +23,7 @@ import grp
 import stat
 import shutil
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, Future
 import numpy as np
 from lru import LRU
 from pathlib import Path
@@ -46,7 +47,7 @@ from miniray.lib.helpers import (
   Limits, error_desc, GB_TO_BYTES, MAX_WORKER_LOOP_SECONDS, TASK_TIMEOUT_GRACE_SECONDS, JOB_CACHE_SIZE,
   get_exception_details,
 )
-from miniray.lib.uv import VenvCache, pycache_dir_for_venv
+from miniray.lib.uv import sync_venv_cache, cleanup_venvs, populate_venv_cache_from_disk, pycache_dir_for_venv
 from miniray.executor import (
   MinirayResultHeader, JobMetadata, TaskRecord, TaskState, get_metadata_key, get_tasks_key, migrate_job_metadata,
 )
@@ -144,12 +145,13 @@ class Task:
   stderr_file: Path
   start_time: float
   tmp_dir: Path
+  venv_dir: Path
   pickled_fn: bytes
   pickled_args: bytes
 
   def __init__(self, task: TaskRecord, limits: Limits, proc_index: int,
                resource_manager: ResourceManager, r_master: StrictRedis, r_results: StrictRedis,
-               job_metadata: JobMetadata, job_error: tuple[str, str] | None, venv_dir: Path | None, triton_client):
+               job_metadata: JobMetadata, job_error: tuple[str, str] | None, venv_cache: LRU[str, str], triton_client):
     self.task = task
     self.limits = limits
     self.proc_index = proc_index
@@ -157,7 +159,7 @@ class Task:
     self.r_master = r_master
     self.r_results = r_results
     self.job_metadata = job_metadata
-    self.venv_dir = venv_dir
+    self.venv_cache = venv_cache
     self.triton_client = triton_client
 
     self.proc: Optional[subprocess.Popen] = None
@@ -224,7 +226,7 @@ class Task:
 
   def start(self) -> bool:
     try:
-      assert self.venv_dir is not None
+      self.venv_dir = Path(self.venv_cache[self.job])
       task_extra_groups = ["video", "docker"]
 
       # CPU tasks only get a GPU if they reserve GPU memory
@@ -504,7 +506,7 @@ def update_job_metadatas(r_master: StrictRedis, jobs: list[str],
 def get_task(resource_manager: ResourceManager, r_master: StrictRedis,
   r_results: StrictRedis, r_claimed: StrictRedis, job: str,
   job_metadatas: LRU[str, JobMetadata], job_errors: LRU[str, tuple[str, str] | None],
-  venvs: VenvCache, proc_index: int, triton_client) -> Optional[Task]:
+  venvs: LRU[str, str], proc_index: int, triton_client) -> Optional[Task]:
   limits = Limits(**job_metadatas[job].limits)
   temp_key = f"{job}-pending"
   try:
@@ -512,18 +514,6 @@ def get_task(resource_manager: ResourceManager, r_master: StrictRedis,
   except ResourceLimitError as e:
     print(f"[worker] {MINIRAY_TARGET_NAME} resource limit: {error_desc(e)}")
     return None
-
-  venv_dir = None
-  if job_errors.get(job) is None:
-    try:
-      venv_dir = venvs.get(job, job_metadatas[job].codedir)
-    except Exception as e:
-      job_errors[job] = ("VenvSyncError", f"Failed to sync venv for job {job}: {error_desc(e)}")
-      print(f"[worker] venv sync failed for job {job}: {e}")
-    else:
-      if venv_dir is None:
-        resource_manager.release(temp_key)
-        return None
 
   raw_task_uuid = cast(Optional[bytes], r_master.rpop(job))
   if raw_task_uuid is None:  # something else grabbed the last task
@@ -552,11 +542,36 @@ def get_task(resource_manager: ResourceManager, r_master: StrictRedis,
 
   return Task(
     record, limits, proc_index, resource_manager, r_master, r_results,
-    job_metadatas[job], job_errors.get(job), venv_dir, triton_client)
+    job_metadatas[job], job_errors.get(job), venvs, triton_client)
 
 
 def sig_callback(signal):
   print(f"[worker] cleaning up on signal: {signal} ...")
+
+def sync_venv_cache_and_cleanup(job: str, codedir: str, keep: set[str]):
+  venv = sync_venv_cache(codedir, TASK_UID, keep)
+  cleanup_venvs(TASK_UID, keep | {venv.name})
+  (venv.parent / job).symlink_to(venv)
+  return str(venv)
+
+def ensure_venvs(jobs: list[str], job_metadatas: LRU[str, JobMetadata], job_errors: LRU[str, tuple[str, str] | None],
+                 venv_cache: LRU[str, str], pending: dict[str, Future], executor: ThreadPoolExecutor,
+                 active: set[str]):
+  for job in list(pending):
+    if pending[job].done():
+      try:
+        venv_cache[job] = pending.pop(job).result()
+      except Exception as e:
+        job_errors[job] = ("VenvSyncError", f"Failed to sync venv for job {job}: {error_desc(e)}")
+        venv_cache[job] = ""
+        print(f"[worker] venv sync failed for job {job}: {e}")
+  for job in jobs:
+    if job in venv_cache:
+      pass
+    elif len(pending) == 0: # sync and cleanup is not thread-safe, can only do one at a time
+      keep = active | set(venv_cache.keys()) | {Path(p).name for p in venv_cache.values()}
+      pending[job] = executor.submit(sync_venv_cache_and_cleanup, job, job_metadatas[job].codedir, keep)
+
 
 def main():
   os.setpriority(os.PRIO_PROCESS, 0, -10)
@@ -567,7 +582,10 @@ def main():
   triton_client = InferenceServerClient(TRITON_SERVER_ADDRESS, verbose=False) if TRITON_SERVER_ENABLED else None
   rm = ResourceManager(triton_enabled=bool(TRITON_SERVER_ENABLED))
 
-  venvs = VenvCache(TASK_UID, JOB_CACHE_SIZE)
+  venvs: LRU[str, str] = LRU(JOB_CACHE_SIZE)
+  populate_venv_cache_from_disk(venvs, TASK_UID)
+  venv_executor = ThreadPoolExecutor(max_workers=1)
+  pending_venv_syncs: dict[str, Future] = {}
   job_metadatas: LRU[str, JobMetadata] = LRU(JOB_CACHE_SIZE)
   job_errors: LRU[str, tuple[str, str] | None] = LRU(JOB_CACHE_SIZE)
 
@@ -633,11 +651,10 @@ def main():
       jobs = filtered_jobs
       groups = group_jobs(jobs, job_metadatas)
       current_group = get_globally_scheduled_group(r_master, groups, job_metadatas)
-      venvs.update(jobs, {p.venv_dir for p in procs.values() if p and p.venv_dir})
-      if venvs.pending:
-        ready_jobs = [j for j in jobs if venvs.ready(j) or job_errors.get(j) is not None]
-        groups = group_jobs(ready_jobs, job_metadatas)
       timings['redis_sched'] = time.perf_counter() - t0
+
+      active = {p.venv_dir.name for p in procs.values() if p}
+      ensure_venvs(jobs, job_metadatas, job_errors, venvs, pending_venv_syncs, venv_executor, active)
 
       for i, proc in procs.items():
         if time.perf_counter() - worker_loop_start > MAX_WORKER_LOOP_SECONDS:
@@ -669,15 +686,20 @@ def main():
           continue
 
         task = None
-        if current_group is not None and current_group in groups:
-          job = random.choice(groups[current_group])
-          t0 = time.perf_counter()
-          task = get_task(rm, r_master, r_results, r_claimed, job, job_metadatas, job_errors, venvs, i, triton_client)
-          timings['get_task'] += time.perf_counter() - t0
+        if current_group is not None:
+          ready_jobs = [j for j in groups[current_group] if j in venvs]
+          if ready_jobs:
+            job = random.choice(ready_jobs)
+            t0 = time.perf_counter()
+            task = get_task(
+              rm, r_master, r_results, r_claimed, job, job_metadatas, job_errors, venvs, i, triton_client)
+            timings['get_task'] += time.perf_counter() - t0
         if task is None:
-          group = get_randomly_scheduled_group(groups, job_metadatas)
+          ready_groups = {g: [j for j in js if j in venvs] for g, js in groups.items()}
+          ready_groups = {g: js for g, js in ready_groups.items() if js}
+          group = get_randomly_scheduled_group(ready_groups, job_metadatas)
           if group is not None:
-            job = random.choice(groups[group])
+            job = random.choice(ready_groups[group])
             t0 = time.perf_counter()
             task = get_task(rm, r_master, r_results, r_claimed, job, job_metadatas, job_errors, venvs, i, triton_client)
             timings['get_task'] += time.perf_counter() - t0
