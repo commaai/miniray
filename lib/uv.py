@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import shutil
+import sys
 from typing import Union
 from pathlib import Path
 import subprocess
@@ -23,8 +25,17 @@ def base_venv_path(user_id: int):
 def pycache_dir_for_venv(venv_name: str, user_id: int) -> Path:
   return Path(f"/var/cache/miniray/pycache_{user_id}") / venv_name
 
-def sync_venv_cache(codedir: Union[str, Path], user_id: int, venv_name: str):
-  venv_dir = base_venv_path(user_id) / venv_name
+def sync_venv_cache(codedir: Union[str, Path], user_id: int, cached: set[str]):
+  # Editable installs bind the environment to the checkout.
+  project = Path(codedir).absolute()
+  key = hashlib.sha256(f"{project}\0{sys.version_info[:3]}".encode())
+  for name in ("uv.lock", "pyproject.toml", ".python-version"):
+    if name != ".python-version" or (project / name).exists():
+      key.update(b"\0" + (project / name).read_bytes())
+  venv_dir = base_venv_path(user_id) / key.hexdigest()[:16]
+  if venv_dir.name in cached:
+    return venv_dir
+
   # TODO: Try hardlink mode once the uv cache and job venvs share one writable mount.
   sync_cmd = [
     'uv', 'sync', '--project', codedir, '--frozen', '--link-mode', 'symlink',
@@ -48,13 +59,16 @@ def sync_venv_cache(codedir: Union[str, Path], user_id: int, venv_name: str):
   raise ValueError(f"Failed syncing venv={venv_dir} to {codedir} {N_RETRIES} times \n" + "\n".join(errs))
 
 
-def cleanup_venvs(user_id: int, keep_venvs: list[str]):
+def cleanup_venvs(user_id: int, keep_venvs: set[str]):
   base_dir = base_venv_path(user_id)
   if not base_dir.exists():
     return
 
   for venv in base_dir.iterdir():
     if venv.name not in keep_venvs:
+      if venv.is_symlink():
+        venv.unlink()
+        continue
       shutil.rmtree(venv)
       shutil.rmtree(pycache_dir_for_venv(venv.name, user_id), ignore_errors=True)
 
@@ -63,6 +77,7 @@ def populate_venv_cache_from_disk(venv_cache: LRU[str, str], user_id: int) -> No
   base_dir = base_venv_path(user_id)
   if not base_dir.exists():
     return
-  entries = sorted(base_dir.iterdir(), key=lambda p: p.stat().st_mtime)
+  links = (p for p in base_dir.iterdir() if p.is_symlink() and (p / 'bin/python3').is_file())
+  entries = sorted(links, key=lambda p: p.lstat().st_mtime)
   for entry in entries[-venv_cache.get_size():]:
-    venv_cache[entry.name] = str(entry)
+    venv_cache[entry.name] = str(entry.readlink())
