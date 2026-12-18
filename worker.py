@@ -393,7 +393,7 @@ class Task:
         result_header = MinirayResultHeader(self.job, False, HOST_NAME, error_type, error_msg, self.task_uuid)
         self.r_results.lpush(f'fq-{self.job}', json.dumps(result_header))
 
-      self.r_results.expire(f'fq-{self.job}', 86400)  # extend availability for 24 hours
+    self.r_results.expire(f'fq-{self.job}', 86400)  # extend availability for 24 hours
 
     # Transition task key to done — executor deletes it after reading the result
     tasks_key = get_tasks_key(self.job)

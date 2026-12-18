@@ -489,6 +489,7 @@ class Executor(BaseExecutor):
     try:
       uuids = [task_uuid for task_uuid, _ in tasks]
       self._submit_redis_master.lpush(f'{self.submit_queue_id}', *uuids)
+      self._submit_redis_master.expire(self.submit_queue_id, self.config.queue_timeout)
     except BaseException:
       for task_uuid, _ in tasks:
         self._futures.pop(task_uuid, None)
