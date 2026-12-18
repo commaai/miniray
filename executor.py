@@ -126,17 +126,6 @@ def get_tasks_key(job: str) -> str:
 def get_metadata_key(job: str) -> str:
   return f'job-metadata:{job}'
 
-class QueueRedis(StrictRedis):
-  def __init__(self, *, queue_timeout: int, **kwargs):
-    super().__init__(**kwargs)
-    self.queue_timeout = queue_timeout
-
-  def lpush(self, name, *values) -> int:
-    pipe = self.pipeline()
-    pipe.lpush(name, *values)
-    pipe.expire(name, self.queue_timeout)
-    return pipe.execute()[0]
-
 def sync_local_codedir(job_desc: str) -> str:
   cache_name = f"{job_desc}_{socket.gethostname()}_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}_{uuid.uuid4().hex}"
   # TODO dont hardcode XX
@@ -165,10 +154,13 @@ def _execute_batch(fn, *batch, **kwargs):
 
 def _wrap_result_local_redis(data: Any, timeout_seconds: int) -> tuple[str, str]:
   redis_result_host = REDIS_HOST if USE_MAIN_RESULT_REDIS else socket.gethostname()
-  r = QueueRedis(host=redis_result_host, db=10, queue_timeout=timeout_seconds)
+  r = StrictRedis(host=redis_result_host, db=10)
   run_id = cast(dict[str, Any], r.info('server'))['run_id']
   key = f"miniray-{uuid.uuid4()}@{run_id}"
-  r.lpush(key, cloudpickle.dumps(data))
+  pipe = r.pipeline()
+  pipe.lpush(key, cloudpickle.dumps(data))
+  pipe.expire(key, timeout_seconds)
+  pipe.execute()
   return (redis_result_host, key)
 
 def _local_worker_init():
@@ -247,8 +239,7 @@ class Executor(BaseExecutor):
     self.result_queue_id = f'fq-{self.submit_queue_id}'
 
     self._futures: dict[str, tuple[list[MinirayFuture], bytes]] = {}
-    self._submit_redis_master = QueueRedis(
-      host=self.config.redis_host, db=1, socket_keepalive=True, queue_timeout=self.config.queue_timeout)
+    self._submit_redis_master = StrictRedis(host=self.config.redis_host, port=6379, db=1, socket_keepalive=True)
     self._result_redis = StrictRedis(host=self.config.redis_host, port=6379, db=5, socket_keepalive=True)
     self._claimed_redis = StrictRedis(host=self.config.redis_host, port=6379, db=2, socket_keepalive=True)
     self._shutdown_lock = threading.Lock()
@@ -497,7 +488,8 @@ class Executor(BaseExecutor):
     self._futures.update({task_uuid: (task_futures[task_uuid], record) for task_uuid, record in tasks})
     try:
       uuids = [task_uuid for task_uuid, _ in tasks]
-      self._submit_redis_master.lpush(self.submit_queue_id, *uuids)
+      self._submit_redis_master.lpush(f'{self.submit_queue_id}', *uuids)
+      self._submit_redis_master.expire(self.submit_queue_id, self.config.queue_timeout)
     except BaseException:
       for task_uuid, _ in tasks:
         self._futures.pop(task_uuid, None)
