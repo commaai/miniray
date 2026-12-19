@@ -63,6 +63,7 @@ MIN_PRIORITY = 1
 # Extreme priorities cause inefficient context switching between jobs.
 MAX_PRIORITY = 20
 SIGKILL_GRACE_SECONDS = 60
+MAX_REUSE_RESIDUAL_MEM_BYTES = 256 * 1024 * 1024
 
 EMPTY_DIR = Path("/tmp/empty")  # Run worker_task.py from an empty directory so relative path lookups don't hit code.nfs
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -213,6 +214,9 @@ class Task:
 
       t0 = time.perf_counter()
       cgroup_create(self.cgroup_name)
+      if get_cgroup_mem_current(self.cgroup_name) > min(MAX_REUSE_RESIDUAL_MEM_BYTES, mem_limit_bytes // 10):
+        cgroup_delete(self.cgroup_name, recursive=True)
+        cgroup_create(self.cgroup_name)
       cgroup_set_numa_nodes(self.cgroup_name, [self.numa_node])
       cgroup_set_memory_limit(self.cgroup_name, mem_limit_bytes)
       self._start_cpu_time = get_cgroup_cpu_usage(self.cgroup_name)
@@ -360,7 +364,7 @@ class Task:
       if not exiting:
         raise RuntimeError(f"{self.cgroup_name}: a process survived SIGKILL+{SIGKILL_GRACE_SECONDS}s")
       print(f"[worker] {self.cgroup_name}: a process survived SIGKILL+{SIGKILL_GRACE_SECONDS}s")
-    elif self._killed_cgroup:
+    elif self._killed_cgroup or (self.proc is not None and self.proc.returncode == -signal.SIGKILL):
       # Pre-8e3599202166 kernels spuriously SIGKILL CLONE_INTO_CGROUP children in a previously killed cgroup
       cgroup_delete(self.cgroup_name, recursive=True)
     self.reap_timings['cgroup'] = time.perf_counter() - t0
