@@ -17,6 +17,10 @@ def get_cgroup_mem_usage(cgroup):
     max_bytes = int(f.read())
   return max_bytes
 
+def get_cgroup_mem_current(cgroup):
+  with Path(f'/sys/fs/cgroup/{cgroup}/memory.current').open() as f:
+    return int(f.read())
+
 def get_cpu_usage():
   if TASK_CGROUP:
     return get_cgroup_cpu_usage(TASK_CGROUP)
