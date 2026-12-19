@@ -40,7 +40,7 @@ from miniray.lib.resource_manager import ResourceManager, ResourceLimitError, GP
 from miniray.lib.worker_helpers import ExponentialBackoff
 from miniray.lib.triton_helpers import TRITON_SERVER_ADDRESS, check_triton_server_health, wait_for_triton_server
 from miniray.lib.system_helpers import (
-  get_cgroup_cpu_usage, get_cgroup_mem_usage,
+  get_cgroup_cpu_usage, get_cgroup_mem_current,
 )
 from miniray.lib.statsd_helpers import statsd
 from miniray.lib.helpers import (
@@ -63,6 +63,7 @@ MIN_PRIORITY = 1
 # Extreme priorities cause inefficient context switching between jobs.
 MAX_PRIORITY = 20
 SIGKILL_GRACE_SECONDS = 60
+MAX_REUSE_RESIDUAL_MEM_BYTES = 256 * 1024 * 1024
 
 EMPTY_DIR = Path("/tmp/empty")  # Run worker_task.py from an empty directory so relative path lookups don't hit code.nfs
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -167,6 +168,9 @@ class Task:
     self._reaped = False
     self._timed_out = False
     self._kill_deadline: Optional[float] = None
+    self._killed_cgroup = False
+    self._start_cpu_time = 0.0
+    self._mem_peak = 0
     self._task_result = b''
     self._error = job_error
     self.init_timings = {}
@@ -210,8 +214,12 @@ class Task:
 
       t0 = time.perf_counter()
       cgroup_create(self.cgroup_name)
+      if get_cgroup_mem_current(self.cgroup_name) > min(MAX_REUSE_RESIDUAL_MEM_BYTES, mem_limit_bytes // 10):
+        cgroup_delete(self.cgroup_name, recursive=True)
+        cgroup_create(self.cgroup_name)
       cgroup_set_numa_nodes(self.cgroup_name, [self.numa_node])
       cgroup_set_memory_limit(self.cgroup_name, mem_limit_bytes)
+      self._start_cpu_time = get_cgroup_cpu_usage(self.cgroup_name)
       create_tmp_dir(self.tmp_dir, TASK_UID, self.task_gid)
       self.init_timings["cgroup"] = time.perf_counter() - t0
 
@@ -285,11 +293,15 @@ class Task:
 
     if self._kill_deadline is None:
       t0 = time.perf_counter()
+      # On 6.12+, replace polling with per-fd memory.peak reset
+      self._mem_peak = max(self._mem_peak, get_cgroup_mem_current(self.cgroup_name))
       self.proc.poll()
       if self.proc.returncode is None and not self._timed_out and self._error is None:
         self.reap_timings['poll'] = time.perf_counter() - t0
         return False  # still running
-      cgroup_kill(self.cgroup_name)
+      if cgroup_is_populated(self.cgroup_name):
+        cgroup_kill(self.cgroup_name)
+        self._killed_cgroup = True
       self._kill_deadline = time.perf_counter() + SIGKILL_GRACE_SECONDS
       self.reap_timings['kill'] = time.perf_counter() - t0
 
@@ -353,7 +365,8 @@ class Task:
       if not exiting:
         raise RuntimeError(f"{self.cgroup_name}: a process survived SIGKILL+{SIGKILL_GRACE_SECONDS}s")
       print(f"[worker] {self.cgroup_name}: a process survived SIGKILL+{SIGKILL_GRACE_SECONDS}s")
-    else:
+    elif self._killed_cgroup or (self.proc is not None and self.proc.returncode == -signal.SIGKILL):
+      # Drop on 7.0+ (8e3599202166) or without CgroupPopen: older kernels SIGKILL CLONE_INTO_CGROUP after cgroup.kill
       cgroup_delete(self.cgroup_name, recursive=True)
     self.reap_timings['cgroup'] = time.perf_counter() - t0
     return True
@@ -362,8 +375,8 @@ class Task:
     task_run_time = time.perf_counter() - self.start_time
     if self.proc is not None:
       t0 = time.perf_counter()
-      task_cpu_time = get_cgroup_cpu_usage(self.cgroup_name)
-      task_memory_gb = get_cgroup_mem_usage(self.cgroup_name) * 1e-9
+      task_cpu_time = get_cgroup_cpu_usage(self.cgroup_name) - self._start_cpu_time
+      task_memory_gb = self._mem_peak * 1e-9
       self.reap_timings['stats'] = time.perf_counter() - t0
 
       t0 = time.perf_counter()
