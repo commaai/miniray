@@ -293,6 +293,7 @@ class Task:
 
     if self._kill_deadline is None:
       t0 = time.perf_counter()
+      # On 6.12+, replace polling with per-fd memory.peak reset
       self._mem_peak = max(self._mem_peak, get_cgroup_mem_current(self.cgroup_name))
       self.proc.poll()
       if self.proc.returncode is None and not self._timed_out and self._error is None:
@@ -365,7 +366,7 @@ class Task:
         raise RuntimeError(f"{self.cgroup_name}: a process survived SIGKILL+{SIGKILL_GRACE_SECONDS}s")
       print(f"[worker] {self.cgroup_name}: a process survived SIGKILL+{SIGKILL_GRACE_SECONDS}s")
     elif self._killed_cgroup or (self.proc is not None and self.proc.returncode == -signal.SIGKILL):
-      # Pre-8e3599202166 kernels spuriously SIGKILL CLONE_INTO_CGROUP children in a previously killed cgroup
+      # Drop on 7.0+ (8e3599202166) or without CgroupPopen: older kernels SIGKILL CLONE_INTO_CGROUP after cgroup.kill
       cgroup_delete(self.cgroup_name, recursive=True)
     self.reap_timings['cgroup'] = time.perf_counter() - t0
     return True
