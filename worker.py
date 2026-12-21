@@ -146,7 +146,7 @@ class Task:
   stderr_file: Path
   start_time: float
   tmp_dir: Path
-  venv_dir: str
+  venv_dir: Path
   pickled_fn: bytes
   pickled_args: bytes
 
@@ -234,6 +234,7 @@ class Task:
 
   def start(self) -> bool:
     try:
+      self.venv_dir = Path(self.venv_cache[self.job])
       task_extra_groups = ["video", "docker"]
 
       # CPU tasks only get a GPU if they reserve GPU memory
@@ -247,7 +248,7 @@ class Task:
         **os.environ,
         'NO_PROGRESS': '1',
         'CUPY_CACHE_DIR': str(CUPY_CACHE_DIR),
-        'PYTHONPYCACHEPREFIX': str(pycache_dir_for_venv(self.job, TASK_UID)),
+        'PYTHONPYCACHEPREFIX': str(pycache_dir_for_venv(self.venv_dir.name, TASK_UID)),
         'CUDA_VISIBLE_DEVICES': ','.join(cuda_visible_devices),
         'USER': 'batman',
         'HOME': '/home/batman',
@@ -266,7 +267,7 @@ class Task:
         'PWD': str(EMPTY_DIR),
         **self.job_metadata.env,
       }
-      python3_exe = str(Path(self.venv_cache[self.job]) / "bin/python3")
+      python3_exe = str(self.venv_dir / "bin/python3")
 
       p_args = [python3_exe, str(SCRIPT_DIR / "lib/worker_task.py")]
       if DEBUG: print("[worker]", " ".join(p_args))
@@ -560,13 +561,15 @@ def get_task(resource_manager: ResourceManager, r_master: StrictRedis,
 def sig_callback(signal):
   print(f"[worker] cleaning up on signal: {signal} ...")
 
-def sync_venv_cache_and_cleanup(job: str, codedir: str, venv_cache: LRU[str, str]):
-  venv_path = str(sync_venv_cache(codedir, TASK_UID, job))
-  cleanup_venvs(TASK_UID, keep_venvs=list(venv_cache.keys())+[job,])
-  return venv_path
+def sync_venv_cache_and_cleanup(job: str, codedir: str, keep: set[str]):
+  venv = sync_venv_cache(codedir, TASK_UID, keep)
+  cleanup_venvs(TASK_UID, keep | {venv.name})
+  (venv.parent / job).symlink_to(venv)
+  return str(venv)
 
 def ensure_venvs(jobs: list[str], job_metadatas: LRU[str, JobMetadata], job_errors: LRU[str, tuple[str, str] | None],
-                 venv_cache: LRU[str, str], pending: dict[str, Future], executor: ThreadPoolExecutor):
+                 venv_cache: LRU[str, str], pending: dict[str, Future], executor: ThreadPoolExecutor,
+                 active: set[str]):
   for job in list(pending):
     if pending[job].done():
       try:
@@ -579,7 +582,8 @@ def ensure_venvs(jobs: list[str], job_metadatas: LRU[str, JobMetadata], job_erro
     if job in venv_cache:
       pass
     elif len(pending) == 0: # sync and cleanup is not thread-safe, can only do one at a time
-      pending[job] = executor.submit(sync_venv_cache_and_cleanup, job, job_metadatas[job].codedir, venv_cache)
+      keep = active | set(venv_cache.keys()) | {Path(p).name for p in venv_cache.values()}
+      pending[job] = executor.submit(sync_venv_cache_and_cleanup, job, job_metadatas[job].codedir, keep)
 
 
 def main():
@@ -662,7 +666,8 @@ def main():
       current_group = get_globally_scheduled_group(r_master, groups, job_metadatas)
       timings['redis_sched'] = time.perf_counter() - t0
 
-      ensure_venvs(jobs, job_metadatas, job_errors, venvs, pending_venv_syncs, venv_executor)
+      active = {p.venv_dir.name for p in procs.values() if p}
+      ensure_venvs(jobs, job_metadatas, job_errors, venvs, pending_venv_syncs, venv_executor, active)
 
       for i, proc in procs.items():
         if time.perf_counter() - worker_loop_start > MAX_WORKER_LOOP_SECONDS:
